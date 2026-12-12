@@ -1,4 +1,5 @@
 #include "Crate.h"
+#include "BinaryData.h"
 
 static constexpr int kReadyTarget = 3;      // quanti dischi tenere pronti
 
@@ -24,6 +25,7 @@ Crate::Crate() : juce::Thread ("Paffetti Digger crate"), alive (std::make_shared
     loadState();
     if (! engineLooksValid())
         if (auto found = findEngineFolder(); found != juce::File()) { const juce::ScopedLock sl (lock); engine = found; }
+    updateEngineScript();
     rescan();
     startThread (juce::Thread::Priority::low);
 }
@@ -82,9 +84,32 @@ void Crate::notifyChange()
     juce::MessageManager::callAsync ([this, flag] { if (flag->load() && onChange) onChange(); });
 }
 
+// il plugin porta con sé l'ultima versione di motore.py: se nella cartella del motore ce n'è una più vecchia,
+// la mette da parte (motore_vecchio.py) e scrive quella nuova. Così non serve sostituire file a mano.
+static int scriptVersion (const juce::String& text)
+{
+    auto i = text.indexOf ("PD_MOTORE_VERSIONE");
+    if (i < 0) return 1;
+    return text.substring (i).fromFirstOccurrenceOf ("=", false, false).trim().getIntValue();
+}
+
+void Crate::updateEngineScript()
+{
+    auto e = getEngineFolder();
+    auto f = e.getChildFile ("motore.py");
+    if (! f.existsAsFile()) return;
+    const juce::String bundled (juce::CharPointer_UTF8 (BinaryData::motore_py), (size_t) BinaryData::motore_pySize);
+    if (scriptVersion (f.loadFileAsString()) >= scriptVersion (bundled)) return;
+    auto backup = e.getChildFile ("motore_vecchio.py");
+    backup.deleteFile();
+    f.copyFileTo (backup);
+    if (f.replaceWithText (bundled, false, false, "\n")) engineUpdated.store (1);
+}
+
 void Crate::setEngineFolder (const juce::File& f)
 {
     { const juce::ScopedLock sl (lock); engine = f; }
+    updateEngineScript();
     saveState();
     rescan();
 }
@@ -186,6 +211,7 @@ juce::Array<juce::File> Crate::keptRecords() const
 void Crate::setAutoDig (bool b)                 { autoDig.store (b); saveState(); notify(); }
 void Crate::setFilters (const DigFilters& f)    { const juce::ScopedLock sl (lock); filters = f; }
 juce::String Crate::lastMessage() const         { const juce::ScopedLock sl (lock); return message; }
+juce::String Crate::lastErrorDetail() const     { const juce::ScopedLock sl (lock); return errorDetail; }
 
 double Crate::digProgress() const
 {
@@ -211,6 +237,11 @@ void Crate::run()
         cmd.add (e.getChildFile ("motore.py").getFullPathName());
         cmd.add ("--random");
         cmd.add ("--out"); cmd.add (e.getFullPathName());
+        {
+            // il catalogo dello scanner: il percorso è scritto in catalogo_path.txt, accanto al motore
+            const auto cat = e.getChildFile ("catalogo_path.txt").loadFileAsString().trim();
+            if (cat.isNotEmpty() && juce::File::isAbsolutePath (cat) && juce::File (cat).existsAsFile()) { cmd.add ("--catalogo"); cmd.add (cat); }
+        }
         if (f.useBpm && f.bpm > 40.0)
         {
             cmd.add ("--bpm");
@@ -231,7 +262,6 @@ void Crate::run()
         }
         digging.store (true);
         digStartMs.store (juce::Time::getMillisecondCounterHiRes());
-        { const juce::ScopedLock sl (lock); message = "digging"; }
         notifyChange();
 
         juce::String output;
@@ -250,7 +280,16 @@ void Crate::run()
         if (code == 0 && took > 20.0) expectedSec.store (0.5 * expectedSec.load() + 0.5 * took);
         {
             const juce::ScopedLock sl (lock);
-            message = code == 0 ? juce::String() : ("engine error: " + output.trim().fromLastOccurrenceOf ("\n", false, false).substring (0, 80));
+            if (code == 0) { message = {}; errorDetail = {}; }
+            else
+            {
+                auto lines = juce::StringArray::fromLines (output.trim());
+                lines.removeEmptyStrings();
+                while (lines.size() > 14) lines.remove (0);
+                errorDetail = lines.joinIntoString ("\n");
+                message = lines.isEmpty() ? juce::String ("the engine stopped (code " + juce::String ((int) code) + ")") : lines[lines.size() - 1];
+                e.getChildFile ("ultimo_errore.txt").replaceWithText (juce::Time::getCurrentTime().toString (true, true) + "\n" + juce::String (cmd.joinIntoString (" ")) + "\n\n" + output);
+            }
         }
         rescan();
         if (code != 0) wait (20000);      // se il motore dà errore non si insiste a raffica

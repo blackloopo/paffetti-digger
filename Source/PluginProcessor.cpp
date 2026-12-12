@@ -46,6 +46,8 @@ DiggerProcessor::DiggerProcessor()
     for (auto* p : { "pitch", "tape", "recTempo", "trim" }) apvts.addParameterListener (p, this);
     for (auto& p : padPos) p.store (-1.0f);
     for (auto& p : patterns) p.store (0);
+    for (auto& s : padSlices) s.store (0);
+    for (auto& pe : padEnv) for (int k = 0; k < envCount; ++k) pe[(size_t) k].store (envDefault (k));
     startThread (juce::Thread::Priority::normal);
 }
 
@@ -106,6 +108,26 @@ void DiggerProcessor::setStatus (const juce::String& t, int forMs)
 bool DiggerProcessor::canGoBack() const                            { const juce::ScopedLock sl (stateLock); return ! history.isEmpty(); }
 
 std::array<PadDef, kNumPads> DiggerProcessor::getPadDefs() const   { const juce::ScopedLock sl (stateLock); return padDefs; }
+bool DiggerProcessor::isHeld (int pad) const                       { const juce::ScopedLock sl (stateLock); return held[(size_t) pad]; }
+std::shared_ptr<const Record> DiggerProcessor::getPadRecord (int pad) const { const juce::ScopedLock sl (stateLock); return padRecs[(size_t) pad]; }
+
+void DiggerProcessor::setHeld (int pad, bool h)
+{
+    bool reload = false;
+    {
+        const juce::ScopedLock sl (stateLock);
+        held[(size_t) pad] = h;
+        // lasciando HOLD su un pad che viene da un altro disco, il pad torna al disco sul piatto
+        if (! h && record != nullptr && padRecs[(size_t) pad] != record)
+        {
+            padRecs[(size_t) pad] = record;
+            padDefs[(size_t) pad] = record->pads[(size_t) pad];
+            reload = true;
+        }
+    }
+    recVersion.fetch_add (1);
+    if (reload) markDirty();
+}
 
 void DiggerProcessor::loadRecord (const juce::File& folder, bool keepPadDefs)
 {
@@ -172,16 +194,32 @@ void DiggerProcessor::setPadDef (int pad, PadDef d)
     if (pad < 0 || pad >= kNumPads) return;
     {
         const juce::ScopedLock sl (stateLock);
-        if (record != nullptr)
+        if (auto& pr = padRecs[(size_t) pad]; pr != nullptr)
         {
-            const int last = juce::jmax (1, record->numBeats() - 1);
+            const int last = juce::jmax (1, pr->numBeats() - 1);
             d.startBeat = juce::jlimit (0, juce::jmax (0, last - 1), d.startBeat);
             d.numBeats = juce::jlimit (1, juce::jmax (1, last - d.startBeat), d.numBeats);
+            d.nudge = juce::jlimit (-1.0, 1.0, d.nudge);
         }
         padDefs[(size_t) pad] = d;
     }
     recVersion.fetch_add (1);
     markDirty();
+}
+
+void DiggerProcessor::nudgePad (int pad, double seconds)
+{
+    auto d = getPadDefs()[(size_t) pad];
+    d.nudge = juce::jlimit (-1.0, 1.0, d.nudge + seconds);
+    if (std::abs (d.nudge) < 0.0002) d.nudge = 0.0;
+    setPadDef (pad, d);
+}
+
+void DiggerProcessor::resetNudge (int pad)
+{
+    auto d = getPadDefs()[(size_t) pad];
+    d.nudge = 0.0;
+    setPadDef (pad, d);
 }
 
 void DiggerProcessor::scalePadLength (int pad, bool doubleIt)
@@ -223,7 +261,27 @@ void DiggerProcessor::run()
             auto r = Record::load (toLoad, err);
             {
                 const juce::ScopedLock sl (stateLock);
-                if (r != nullptr) { record = r; if (! keepDefs) padDefs = r->pads; }
+                if (r != nullptr)
+                {
+                    record = r;
+                    for (int p = 0; p < kNumPads; ++p)
+                    {
+                        if (held[(size_t) p] && padRecs[(size_t) p] != nullptr) continue;       // HOLD: resta col suo disco
+                        padRecs[(size_t) p] = r;
+                        if (! keepDefs) padDefs[(size_t) p] = r->pads[(size_t) p];
+                    }
+                }
+            }
+            // apertura di un progetto: i pad tenuti tornano dai loro dischi
+            for (int p = 0; p < kNumPads; ++p)
+            {
+                juce::File hf;
+                { const juce::ScopedLock sl (stateLock); hf = pendingHeld[(size_t) p]; pendingHeld[(size_t) p] = juce::File(); }
+                if (hf == juce::File() || hf == toLoad) continue;
+                std::shared_ptr<const Record> hr;
+                for (int q = 0; q < p && hr == nullptr; ++q) if (auto pr = getPadRecord (q); pr != nullptr && pr->folder == hf) hr = pr;
+                if (hr == nullptr) { juce::String e2; hr = Record::load (hf, e2); }
+                if (hr != nullptr) { const juce::ScopedLock sl (stateLock); padRecs[(size_t) p] = hr; held[(size_t) p] = true; }
             }
             if (r == nullptr) setStatus (err);
             else if (replayNote.exchange (false)) setStatus ("NO NEW RECORD READY YET: THIS ONE YOU ALREADY HEARD", 5000);
@@ -235,11 +293,11 @@ void DiggerProcessor::run()
         wait (120);                                   // piccola attesa: se stanno arrivando altri cambi, si fa un render solo
         if (dirty.load() || threadShouldExit()) continue;
 
-        std::shared_ptr<const Record> rec; std::array<PadDef, kNumPads> defs;
-        { const juce::ScopedLock sl (stateLock); rec = record; defs = padDefs; }
+        std::shared_ptr<const Record> rec; std::array<PadDef, kNumPads> defs; std::array<std::shared_ptr<const Record>, kNumPads> recs;
+        { const juce::ScopedLock sl (stateLock); rec = record; defs = padDefs; recs = padRecs; }
         if (rec == nullptr) continue;
         rendering.store (true);
-        auto set = renderAllPads (rec, defs, currentSettings(), &dirty);
+        auto set = renderAllPads (recs, rec, defs, currentSettings(), &dirty);
         rendering.store (false);
         if (set != nullptr)
         {
@@ -251,17 +309,15 @@ void DiggerProcessor::run()
 }
 
 // ================================================================ audio
-void DiggerProcessor::padOnFromUI (int pad)
+void DiggerProcessor::pushUi (bool on, int pad, int slice)
 {
     const auto s = uiFifo.write (1);
-    if (s.blockSize1 > 0) uiEvents[(size_t) s.startIndex1] = { true, pad };
+    if (s.blockSize1 > 0) uiEvents[(size_t) s.startIndex1] = { on, pad, slice };
 }
-
-void DiggerProcessor::padOffFromUI (int pad)
-{
-    const auto s = uiFifo.write (1);
-    if (s.blockSize1 > 0) uiEvents[(size_t) s.startIndex1] = { false, pad };
-}
+void DiggerProcessor::padOnFromUI (int pad)                  { pushUi (true, pad, -1); }
+void DiggerProcessor::padOffFromUI (int pad)                 { pushUi (false, pad, -1); }
+void DiggerProcessor::sliceOnFromUI (int pad, int slice)     { pushUi (true, pad, slice); }
+void DiggerProcessor::sliceOffFromUI (int pad, int slice)    { pushUi (false, pad, slice); }
 
 bool DiggerProcessor::padIsLatched (int pad) const
 {
@@ -274,21 +330,38 @@ void DiggerProcessor::releasePad (int pad)
     for (auto& v : voices) if (v.active && v.pad == pad) v.releasing = true;
 }
 
-void DiggerProcessor::startVoice (int pad, bool loop, bool held)
+void DiggerProcessor::startVoice (int pad, bool loop, bool heldNote, int slice)
 {
     releasePad (pad);
     Voice* slot = nullptr;
     for (auto& v : voices) if (! v.active) { slot = &v; break; }
     if (slot == nullptr) { slot = &voices[0]; for (auto& v : voices) if (v.age < slot->age) slot = &v; }
     *slot = Voice {};
-    slot->active = true; slot->pad = pad; slot->loop = loop; slot->held = held; slot->age = ++voiceClock;
+    slot->active = true; slot->pad = pad; slot->loop = loop; slot->held = heldNote; slot->age = ++voiceClock;
+    const int n = getSlices (pad);
+    if (slice >= 0 && n > 0 && slice < n)
+    {
+        slot->slice = slice; slot->loop = false;
+        slot->sliceA = (float) slice / (float) n; slot->sliceB = (float) (slice + 1) / (float) n;
+        if (live != nullptr) slot->pos = (double) slot->sliceA * live->pad[pad].length;
+    }
 }
 
 void DiggerProcessor::renderSegment (juce::AudioBuffer<float>& buffer, int start, int num)
 {
     if (num <= 0 || live == nullptr) return;
     const float rate = (float) sr.load();
-    const float attack = 1.0f / (0.002f * rate), release = 1.0f / (0.008f * rate), gainSlew = 1.0f / (0.01f * rate);
+    const float gainSlew = 1.0f / (0.01f * rate);
+    float aStep[kNumPads], dStep[kNumPads], sus[kNumPads], rStep[kNumPads], vol[kNumPads];
+    for (int p = 0; p < kNumPads; ++p)
+    {
+        auto ms = [rate] (float m) { return 1.0f / juce::jmax (1.0f, 0.001f * juce::jmax (1.0f, m) * rate); };
+        aStep[p] = ms (juce::jmax (1.0f, getPadEnv (p, envAttack)));
+        sus[p] = getPadEnv (p, envSustain);
+        dStep[p] = getPadEnv (p, envDecay) < 1.0f ? 1.0f : ms (getPadEnv (p, envDecay)) * (1.0f - sus[p]);
+        rStep[p] = ms (juce::jmax (4.0f, getPadEnv (p, envRelease)));
+        vol[p] = juce::Decibels::decibelsToGain (getPadEnv (p, envVolume), -60.0f);
+    }
 
     bool anySolo = false;
     for (int s = 0; s < stem::count; ++s) anySolo = anySolo || pSolo[s]->load() > 0.5f;
@@ -311,13 +384,18 @@ void DiggerProcessor::renderSegment (juce::AudioBuffer<float>& buffer, int start
             const auto& pa = live->pad[v.pad];
             if (pa.length <= 0) { v.active = false; continue; }
             int idx = (int) v.pos;
+            if (v.slice >= 0 && idx >= (int) (v.sliceB * (float) pa.length)) { v.active = false; continue; }
             if (idx >= pa.length)
             {
                 if (v.loop && ! v.releasing) { v.pos = 0.0; idx = 0; }
                 else { v.active = false; continue; }
             }
-            if (v.releasing) { v.env -= release; if (v.env <= 0.0f) { v.active = false; continue; } }
-            else if (v.env < 1.0f) v.env = juce::jmin (1.0f, v.env + attack);
+            const int vp = v.pad;
+            if (v.releasing) { v.env -= rStep[vp]; if (v.env <= 0.0f) { v.active = false; continue; } }
+            else if (v.stage == 0) { v.env += aStep[vp]; if (v.env >= 1.0f) { v.env = 1.0f; v.stage = 1; } }
+            else if (v.stage == 1) { v.env -= dStep[vp]; if (v.env <= sus[vp]) { v.env = sus[vp]; v.stage = 2; } }
+            else v.env = sus[vp];
+            if (v.env <= 0.0f && v.stage == 2) { v.active = false; continue; }
 
             float sl = 0.0f, sr2 = 0.0f;
             for (int k = 0; k < pa.numLayers; ++k)
@@ -326,7 +404,8 @@ void DiggerProcessor::renderSegment (juce::AudioBuffer<float>& buffer, int start
                 sl += g * pa.layers[k].getSample (0, idx);
                 sr2 += g * pa.layers[k].getSample (1, idx);
             }
-            l += sl * v.env; r += sr2 * v.env;
+            const float gv = v.env * vol[vp];
+            l += sl * gv; r += sr2 * gv;
             v.pos += 1.0;
         }
         outL[i] += l;
@@ -369,23 +448,28 @@ void DiggerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     }
 
     // ---- eventi del blocco: MIDI, click dall'interfaccia, passi del sequencer
-    struct Ev { int offset, type, pad; };       // type: 0 off, 1 on, 2 passo del sequencer, 3 tutto spento
+    // type: 0 off, 1 on, 2 passo del sequencer, 3 tutto spento, 4 fetta on, 5 fetta off
+    struct Ev { int offset, type, pad, slice; };
     Ev evs[160]; int ne = 0;
-    auto push = [&] (int off, int type, int pad) { if (ne < 160) evs[ne++] = { juce::jlimit (0, juce::jmax (0, n - 1), off), type, pad }; };
+    auto push = [&] (int off, int type, int pad, int slice = -1) { if (ne < 160) evs[ne++] = { juce::jlimit (0, juce::jmax (0, n - 1), off), type, pad, slice }; };
 
+    const int selPad = juce::jlimit (0, kNumPads - 1, selectedPad.load());
     for (const auto meta : midi)
     {
         const auto m = meta.getMessage();
-        const int pad = m.getNoteNumber() - kFirstNote;
+        const int pad = m.getNoteNumber() - kFirstNote, slice = m.getNoteNumber() - kFirstSliceNote;
         if (m.isNoteOn() && pad >= 0 && pad < kNumPads) push (meta.samplePosition, 1, pad);
         else if (m.isNoteOff() && pad >= 0 && pad < kNumPads) push (meta.samplePosition, 0, pad);
+        else if (m.isNoteOn() && slice >= 0 && slice < getSlices (selPad)) push (meta.samplePosition, 4, selPad, slice);
+        else if (m.isNoteOff() && slice >= 0 && slice < 16) push (meta.samplePosition, 5, selPad, slice);
         else if (m.isAllNotesOff() || m.isAllSoundOff()) push (meta.samplePosition, 3, 0);
     }
     midi.clear();
     {
         const auto s = uiFifo.read (uiFifo.getNumReady());
-        for (int i = 0; i < s.blockSize1; ++i) push (0, uiEvents[(size_t) (s.startIndex1 + i)].on ? 1 : 0, uiEvents[(size_t) (s.startIndex1 + i)].pad);
-        for (int i = 0; i < s.blockSize2; ++i) push (0, uiEvents[(size_t) (s.startIndex2 + i)].on ? 1 : 0, uiEvents[(size_t) (s.startIndex2 + i)].pad);
+        auto fromUi = [&] (const UiEvent& u) { if (u.slice >= 0) push (0, u.on ? 4 : 5, u.pad, u.slice); else push (0, u.on ? 1 : 0, u.pad); };
+        for (int i = 0; i < s.blockSize1; ++i) fromUi (uiEvents[(size_t) (s.startIndex1 + i)]);
+        for (int i = 0; i < s.blockSize2; ++i) fromUi (uiEvents[(size_t) (s.startIndex2 + i)]);
     }
 
     const bool seqOn = pSeqOn->load() > 0.5f;
@@ -441,6 +525,10 @@ void DiggerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
                 if (gate) for (auto& v : voices) if (v.active && v.pad == pad && v.held) v.releasing = true;
                 break;
             case 2: startVoice (pad, false, false); break;
+            case 4: startVoice (pad, false, true, evs[e].slice); break;
+            case 5:
+                if (gate) for (auto& v : voices) if (v.active && v.pad == pad && v.slice == evs[e].slice && v.held) v.releasing = true;
+                break;
             default: for (auto& v : voices) v.releasing = true; break;
         }
     }
@@ -497,11 +585,12 @@ static juce::String safeName (juce::String s)
 
 juce::File DiggerProcessor::writePadWav (int pad)
 {
-    auto rec = getRecord();
+    auto rec = getPadRecord (pad), main = getRecord();
     if (rec == nullptr) return {};
     PadAudio pa;
     const auto def = getPadDefs()[(size_t) pad];
-    const auto rs = currentSettings();
+    auto rs = currentSettings();
+    if (! rs.lockTempo && main != nullptr && rec != main) { rs.lockTempo = true; rs.targetBpm = main->bpm; }
     renderPad (*rec, def, rs, pa);
     if (pa.length <= 0) return {};
 
@@ -516,6 +605,21 @@ juce::File DiggerProcessor::writePadWav (int pad)
         if (on) for (int c = 0; c < 2; ++c) mix.addFrom (c, 0, pa.layers[k], c, 0, pa.length);
     }
     const double bpm = rs.lockTempo ? rs.targetBpm : rec->bpm;
+    // envelope e volume del pad anche nel file
+    {
+        const float rate = (float) rs.outRate;
+        const float vol = juce::Decibels::decibelsToGain (getPadEnv (pad, envVolume), -60.0f);
+        const int aN = (int) (getPadEnv (pad, envAttack) * 0.001f * rate), dN = (int) (getPadEnv (pad, envDecay) * 0.001f * rate);
+        const float sus = getPadEnv (pad, envSustain);
+        for (int i = 0; i < pa.length; ++i)
+        {
+            float e = 1.0f;
+            if (i < aN) e = (float) i / (float) aN;
+            else if (i < aN + dN) e = 1.0f - (1.0f - sus) * (float) (i - aN) / (float) dN;
+            else if (dN > 0 || sus < 1.0f) e = sus;
+            for (int c = 0; c < 2; ++c) mix.setSample (c, i, mix.getSample (c, i) * e * vol);
+        }
+    }
     auto f = dragFolder().getChildFile (safeName (rec->title) + " - pad " + juce::String (pad + 1) + " " + stem::label (def.stem)
                                         + " " + juce::String (bpm, 1) + "bpm.wav");
     f.deleteFile();
@@ -544,7 +648,7 @@ static juce::File writeMidi (const juce::File& f, const juce::MidiMessageSequenc
 
 juce::File DiggerProcessor::writePadMidi (int pad)
 {
-    auto rec = getRecord();
+    auto rec = getPadRecord (pad);
     if (rec == nullptr) return {};
     const auto def = getPadDefs()[(size_t) pad];
     const int len = def.numBeats * 960;
@@ -588,15 +692,29 @@ void DiggerProcessor::getStateInformation (juce::MemoryBlock& dest)
     {
         const juce::ScopedLock sl (stateLock);
         st.setProperty ("record", record != nullptr ? record->folder.getFullPathName() : juce::String(), nullptr);
+        juce::StringArray hp;
+        for (int p = 0; p < kNumPads; ++p)
+            hp.add (held[(size_t) p] && padRecs[(size_t) p] != nullptr ? padRecs[(size_t) p]->folder.getFullPathName() : juce::String());
+        st.setProperty ("heldPads", hp.joinIntoString ("|"), nullptr);
         juce::StringArray d;
-        for (auto& p : padDefs) d.add (juce::String (p.stem) + ":" + juce::String (p.startBeat) + ":" + juce::String (p.numBeats));
+        for (auto& p : padDefs) d.add (juce::String (p.stem) + ":" + juce::String (p.startBeat) + ":" + juce::String (p.numBeats) + ":" + juce::String (p.nudge, 5));
         st.setProperty ("pads", d.joinIntoString (","), nullptr);
     }
     juce::StringArray pt;
     for (auto& p : patterns) pt.add (juce::String ((juce::int64) p.load()));
     st.setProperty ("patterns", pt.joinIntoString (","), nullptr);
-    st.setProperty ("selected", selectedPad, nullptr);
+    st.setProperty ("selected", selectedPad.load(), nullptr);
+    {
+        juce::StringArray sl;
+        for (auto& s : padSlices) sl.add (juce::String (s.load()));
+        st.setProperty ("slices", sl.joinIntoString (","), nullptr);
+    }
     st.setProperty ("uiScale", uiScale, nullptr);
+    {
+        juce::StringArray e;
+        for (int p = 0; p < kNumPads; ++p) for (int k = 0; k < envCount; ++k) e.add (juce::String (getPadEnv (p, k), 3));
+        st.setProperty ("env", e.joinIntoString (","), nullptr);
+    }
     st.setProperty ("fBpm", filterBpm.load(), nullptr);  st.setProperty ("fKey", filterKey.load(), nullptr);
     st.setProperty ("fSource", filterSource.load(), nullptr);  st.setProperty ("fEra", filterEra.load(), nullptr);
     if (auto xml = st.createXml()) copyXmlToBinary (*xml, dest);
@@ -614,6 +732,23 @@ void DiggerProcessor::setStateInformation (const void* data, int size)
     auto pt = juce::StringArray::fromTokens (st.getProperty ("patterns").toString(), ",", "");
     for (int i = 0; i < kNumPads && i < pt.size(); ++i) patterns[(size_t) i].store ((juce::uint32) pt[i].getLargeIntValue());
     selectedPad = juce::jlimit (0, kNumPads - 1, (int) st.getProperty ("selected", 0));
+    {
+        auto sl = juce::StringArray::fromTokens (st.getProperty ("slices").toString(), ",", "");
+        for (int p = 0; p < kNumPads && p < sl.size(); ++p) setSlices (p, sl[p].getIntValue());
+        auto hp = juce::StringArray::fromTokens (st.getProperty ("heldPads").toString(), "|", "");
+        const juce::ScopedLock lk (stateLock);
+        for (int p = 0; p < kNumPads; ++p)
+        {
+            held[(size_t) p] = false;
+            pendingHeld[(size_t) p] = p < hp.size() && hp[p].isNotEmpty() ? juce::File (hp[p]) : juce::File();
+            if (pendingHeld[(size_t) p] != juce::File()) held[(size_t) p] = true;
+        }
+    }
+    {
+        auto e = juce::StringArray::fromTokens (st.getProperty ("env").toString(), ",", "");
+        if (e.size() == kNumPads * envCount)
+            for (int p = 0; p < kNumPads; ++p) for (int k = 0; k < envCount; ++k) setPadEnv (p, k, e[p * envCount + k].getFloatValue());
+    }
     uiScale = juce::jlimit (0.5f, 1.5f, (float) st.getProperty ("uiScale", 0.8f));
     filterBpm.store ((bool) st.getProperty ("fBpm", true));  filterKey.store ((int) st.getProperty ("fKey", 0));
     filterSource.store (juce::jlimit (0, sourceNames.size() - 1, (int) st.getProperty ("fSource", 0)));
@@ -628,7 +763,8 @@ void DiggerProcessor::setStateInformation (const void* data, int size)
         for (int i = 0; i < kNumPads; ++i)
         {
             auto t = juce::StringArray::fromTokens (d[i], ":", "");
-            if (t.size() == 3) padDefs[(size_t) i] = { t[0].getIntValue(), t[1].getIntValue(), juce::jmax (1, t[2].getIntValue()) };
+            if (t.size() >= 3) padDefs[(size_t) i] = { t[0].getIntValue(), t[1].getIntValue(), juce::jmax (1, t[2].getIntValue()),
+                                                       t.size() >= 4 ? t[3].getDoubleValue() : 0.0 };
         }
         keep = true;
     }

@@ -39,5 +39,6 @@ struct PadSet : juce::ReferenceCountedObject
 };
 
 void renderPad (const Record&, const PadDef&, const RenderSettings&, PadAudio& out);
-PadSet::Ptr renderAllPads (std::shared_ptr<const Record>, const std::array<PadDef, kNumPads>&,
-                           const RenderSettings&, const std::atomic<bool>* cancel = nullptr);
+// recs: il disco di ogni pad (con HOLD possono essere dischi diversi); main: il disco sul piatto
+PadSet::Ptr renderAllPads (const std::array<std::shared_ptr<const Record>, kNumPads>& recs, std::shared_ptr<const Record> main,
+                           const std::array<PadDef, kNumPads>&, const RenderSettings&, const std::atomic<bool>* cancel = nullptr);

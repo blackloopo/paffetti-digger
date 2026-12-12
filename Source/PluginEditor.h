@@ -50,7 +50,7 @@ public:
     void mouseUp (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override;
 
-    static constexpr int W = 1000, H = 976;
+    static constexpr int W = 1000, H = 1054;
     std::function<void (float)> onScale;        // il menu delle impostazioni cambia la grandezza della finestra
     bool pickMode = false;                      // PICK: clic sulla forma d'onda grande = nuovo inizio del pad scelto
 
@@ -66,6 +66,7 @@ private:
     void paintOverview (juce::Graphics&);
     void paintPad (juce::Graphics&, int pad);
     void paintStems (juce::Graphics&);
+    void paintEdit (juce::Graphics&);
     void paintNav (juce::Graphics&);
     void paintSeq (juce::Graphics&);
 
@@ -107,22 +108,33 @@ private:
     R rLock() const         { return { 18, 692, 84, 52 }; }
     R rStem (int i) const   { return { 110 + i * 136, 692, 84, 52 }; }
     R rSolo (int i) const   { return { 198 + i * 136, 692, 40, 52 }; }
-    R rTone() const         { return { 654, 692, 160, 56 }; }
-    R rToneSlider() const   { return { 694, 707, 70, 26 }; }
-    R rLen() const          { return { 822, 692, 160, 56 }; }
-    R rHalf() const         { return { 886, 700, 42, 37 }; }
-    R rDouble() const       { return { 932, 700, 42, 37 }; }
-    R rBack() const         { return { 18, 760, 160, 56 }; }
-    R rNext() const         { return { 186, 760, 548, 56 }; }
-    R rCrate() const        { return { 742, 760, 240, 60 }; }
-    R rSeq() const          { return { 18, 832, 964, 126 }; }
-    R rSeqToggle() const    { return { 30, 842, 84, 42 }; }
-    R rSeqPad (int i) const { return { 122 + i * 46, 842, 42, 42 }; }
-    R rSwingSlider() const  { return { 544, 850, 96, 26 }; }
-    R rBars (int i) const   { return { 700 + i * 64, 842, 60, 42 }; }
-    R rClear() const        { return { 828, 842, 60, 42 }; }
-    R rSeqMidi() const      { return { 894, 842, 76, 42 }; }
-    R rStepRow() const      { return { 30, 894, 942, 54 }; }
+    R rTone() const         { return { 654, 692, 328, 56 }; }
+    R rToneSlider() const   { return { 702, 707, 226, 26 }; }
+    R rPadHold (int i) const    { auto r = rPad (i); return { r.getX() + 30, r.getY() + 5, 44, 16 }; }
+
+    // riga di modifica del pad scelto
+    static constexpr int dy = 78;                   // tutto quello che sta sotto scende di una riga
+    R rEdit() const         { return { 18, 758, 964, 68 }; }
+    R rNudge (int i) const  { static const int xs[4] = { 110, 148, 296, 334 }; return { xs[i], 784, 36, 32 }; }
+    R rNudgeText() const    { return { 186, 784, 108, 32 }; }
+    R rHalf() const         { return { 382, 784, 42, 32 }; }
+    R rDouble() const       { return { 428, 784, 42, 32 }; }
+    R rSlice() const        { return { 480, 784, 96, 32 }; }
+    R rHold() const         { return { 586, 784, 84, 32 }; }
+    R rEnv (int k) const    { return { 682 + k * 60, 766, 56, 54 }; }
+    R rEnvSlider (int k) const { auto r = rEnv (k); return { r.getX(), r.getBottom() - 22, r.getWidth(), 20 }; }
+
+    R rBack() const         { return { 18, 760 + dy, 160, 56 }; }
+    R rNext() const         { return { 186, 760 + dy, 548, 56 }; }
+    R rCrate() const        { return { 742, 760 + dy, 240, 60 }; }
+    R rSeq() const          { return { 18, 832 + dy, 964, 126 }; }
+    R rSeqToggle() const    { return { 30, 842 + dy, 84, 42 }; }
+    R rSeqPad (int i) const { return { 122 + i * 46, 842 + dy, 42, 42 }; }
+    R rSwingSlider() const  { return { 544, 850 + dy, 96, 26 }; }
+    R rBars (int i) const   { return { 700 + i * 64, 842 + dy, 60, 42 }; }
+    R rClear() const        { return { 828, 842 + dy, 60, 42 }; }
+    R rSeqMidi() const      { return { 894, 842 + dy, 76, 42 }; }
+    R rStepRow() const      { return { 30, 894 + dy, 942, 54 }; }
     R rStep (int i, int total) const;
 
     // ---- parametri
@@ -143,7 +155,11 @@ private:
     juce::String padLengthText (int beats) const;
 
     DiggerProcessor& proc;
-    enum class Drag { none, fader, pad, wav, midi, seqMidi, overview };
+    enum class Drag { none, fader, envFader, pad, slice, wav, midi, seqMidi, overview };
+    int dragSlice = -1, dragEnv = -1;
+    void moveStartTo (int x, bool snap);
+    void showCrateInfo();
+    int sliceAt (int pad, juce::Point<int>) const;
     Drag drag = Drag::none;
     int dragPad = -1;
     juce::RangedAudioParameter* dragParam = nullptr;

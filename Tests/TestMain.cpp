@@ -194,7 +194,7 @@ int main (int argc, char** argv)
     // ---- interfaccia a vuoto
     {
         std::unique_ptr<juce::AudioProcessorEditor> ed (proc->createEditor());
-        ed->setSize (1000, 976);
+        ed->setSize (DiggerPanel::W, DiggerPanel::H);
         snapshot (*ed, outDir.getChildFile ("ui_vuota.png"));
     }
 
@@ -304,6 +304,53 @@ int main (int argc, char** argv)
         ph.playing = false; run (*proc, ph, sr, 0.3);
     }
 
+    // ---- spostamento fine dell'inizio: +20 ms sul pad della batteria = il primo colpo arriva 20 ms prima
+    {
+        auto d = proc->getPadDefs()[5];
+        proc->nudgePad (5, 0.020);
+        check (waitReady (*proc), "pad pronti dopo lo spostamento di +20 ms");
+        juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36 + 5, (juce::uint8) 100), 0);
+        auto a = run (*proc, ph, sr, 1.2, &on);
+        auto os = onsets (a, sr);
+        juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36 + 5), 0);
+        run (*proc, ph, sr, 0.2, &off);
+        std::cout << "  colpi dopo lo spostamento: "; for (auto t : os) std::cout << juce::String (t, 3) << " "; std::cout << "\n";
+        // dopo lo spostamento il primo colpo (che stava all'inizio) è uscito dal loop: il secondo arriva a 0.484 - 0.020
+        check (os.size() >= 2 && std::abs (os[0] - (60.0 / 124.0 - 0.020 * 122.0 / 124.0)) < 0.004, "START +20 MS: il colpo arriva 20 ms prima");
+        proc->setPadDef (5, d);
+        waitReady (*proc);
+    }
+
+    // ---- SLICE: pad della batteria (1 battuta) in 4 fette, nota C2+2 = terzo colpo
+    {
+        proc->setSlices (5, 4);
+        proc->selectedPad = 5;
+        juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, DiggerProcessor::kFirstSliceNote + 2, (juce::uint8) 100), 0);
+        auto a = run (*proc, ph, sr, 1.0, &on);
+        auto os = onsets (a, sr);
+        check (os.size() == 1 && os[0] < 0.005 && rms (a, (int) (0.6 * sr), (int) a.size()) < 0.001f, "SLICE: la fetta suona un colpo solo e si ferma");
+        juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, DiggerProcessor::kFirstSliceNote + 2), 0);
+        run (*proc, ph, sr, 0.1, &off);
+        proc->setSlices (5, 0);
+    }
+
+    // ---- ATTACK lento e VOLUME
+    {
+        proc->setPadEnv (1, DiggerProcessor::envAttack, 500.0f);
+        juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36 + 1, (juce::uint8) 100), 0);
+        auto a = run (*proc, ph, sr, 0.8, &on);
+        const float early = rms (a, 0, (int) (0.05 * sr)), late = rms (a, (int) (0.6 * sr), (int) (0.8 * sr));
+        juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36 + 1), 0);
+        run (*proc, ph, sr, 0.2, &off);
+        check (early < late * 0.15f, "ATTACK 500 MS: il suono entra piano");
+        proc->setPadEnv (1, DiggerProcessor::envAttack, 2.0f);
+        proc->setPadEnv (1, DiggerProcessor::envVolume, -6.0f);
+        auto b = run (*proc, ph, sr, 0.8, &on);
+        run (*proc, ph, sr, 0.2, &off);
+        check (std::abs (rms (b, (int) (0.6 * sr), (int) (0.8 * sr)) / late - 0.5f) < 0.03f, "VOLUME -6 DB: metà ampiezza");
+        proc->setPadEnv (1, DiggerProcessor::envVolume, 0.0f);
+    }
+
     // ---- file da trascinare
     {
         auto wav = proc->writePadWav (5);
@@ -328,7 +375,7 @@ int main (int argc, char** argv)
         juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36 + 3, (juce::uint8) 100), 0);
         run (*proc, ph, sr, 0.72, &on);
         std::unique_ptr<juce::AudioProcessorEditor> ed (proc->createEditor());
-        ed->setSize (1000, 976);
+        ed->setSize (DiggerPanel::W, DiggerPanel::H);
         snapshot (*ed, outDir.getChildFile ("ui_principale.png"));
 
         // seconda foto: 2 battute, PICK acceso, voce in mute, un altro pad scelto
@@ -339,7 +386,7 @@ int main (int argc, char** argv)
         waitReady (*proc);
         snapshot (*ed, outDir.getChildFile ("ui_due_battute.png"));
 
-        ed->setSize (800, 781);
+        ed->setSize (800, DiggerPanel::H * 800 / DiggerPanel::W);
         snapshot (*ed, outDir.getChildFile ("ui_80.png"));
         juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36 + 3), 0);
         ph.playing = false; run (*proc, ph, sr, 0.2, &off);
@@ -360,6 +407,30 @@ int main (int argc, char** argv)
         run (*proc, ph, sr, 0.2, &off);
         proc->previousRecord();
         check (waitReady (*proc) && proc->getRecord()->folder == rec->folder, "BACK torna al disco di prima");
+
+        // HOLD: il pad 6 (batteria del primo disco) resta mentre si cambia disco
+        proc->setHeld (5, true);
+        proc->nextRecord();
+        check (waitReady (*proc), "cambio disco con un pad tenuto");
+        check (proc->getRecord()->folder != rec->folder && proc->getPadRecord (5)->folder == rec->folder
+               && proc->getPadRecord (0)->folder == proc->getRecord()->folder, "HOLD: il pad 6 è ancora del primo disco, gli altri del nuovo");
+        juce::MidiBuffer on2; on2.addEvent (juce::MidiMessage::noteOn (1, 36 + 5, (juce::uint8) 100), 0);
+        auto h = run (*proc, ph, sr, 2.2, &on2);
+        auto os = onsets (h, sr);
+        bool ok = os.size() >= 4;
+        for (size_t i = 1; i < os.size(); ++i) ok = ok && std::abs ((os[i] - os[i - 1]) - 60.0 / 124.0) < 0.004;
+        check (ok, "HOLD: il pad tenuto suona ancora a tempo");
+        juce::MidiBuffer off2; off2.addEvent (juce::MidiMessage::noteOff (1, 36 + 5), 0);
+        run (*proc, ph, sr, 0.2, &off2);
+        {
+            std::unique_ptr<juce::AudioProcessorEditor> ed (proc->createEditor());
+            ed->setSize (DiggerPanel::W, DiggerPanel::H);
+            proc->selectedPad = 5;
+            proc->setSlices (2, 8);
+            proc->nudgePad (0, 0.012);
+            waitReady (*proc);
+            snapshot (*ed, outDir.getChildFile ("ui_hold.png"));
+        }
     }
 
     // ---- salvataggio col progetto di Live
@@ -370,7 +441,9 @@ int main (int argc, char** argv)
         p2->setPlayConfigDetails (0, 2, sr, block); p2->prepareToPlay (sr, block);
         p2->setStateInformation (mb.getData(), (int) mb.getSize());
         const bool loaded = waitReady (*p2);
-        check (loaded && p2->getRecord()->folder == rec->folder, "riaprendo il progetto torna lo stesso disco");
+        check (loaded && p2->getRecord()->folder == proc->getRecord()->folder, "riaprendo il progetto torna lo stesso disco");
+        check (p2->isHeld (5) && p2->getPadRecord (5) != nullptr && p2->getPadRecord (5)->folder == rec->folder, "e il pad tenuto torna col suo disco");
+        check (p2->getSlices (2) == 8 && std::abs (p2->getPadDefs()[0].nudge - 0.012) < 0.0001, "e tornano fette e spostamenti");
         check (p2->getStep (5, 7) && p2->getStep (7, 10) && p2->getStep (5, 28), "e tornano i passi del sequencer");
     }
 
@@ -378,7 +451,8 @@ int main (int argc, char** argv)
     {
         const auto t0 = juce::Time::getMillisecondCounterHiRes();
         RenderSettings rs; rs.targetBpm = 126.0; rs.outRate = sr;
-        auto set = renderAllPads (rec, proc->getPadDefs(), rs);
+        std::array<std::shared_ptr<const Record>, kNumPads> recs; recs.fill (rec);
+        auto set = renderAllPads (recs, rec, proc->getPadDefs(), rs);
         std::cout << "  preparare gli 8 pad a un nuovo tempo: " << juce::roundToInt (juce::Time::getMillisecondCounterHiRes() - t0) << " ms\n";
     }
 

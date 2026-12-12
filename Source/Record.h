@@ -19,6 +19,7 @@ struct PadDef
     int stem = stem::full;     // quale stem suona il pad (full = somma degli stem accesi)
     int startBeat = 0;         // da quale battito della griglia parte
     int numBeats = 4;          // quanto dura, in battiti (4 = una battuta)
+    double nudge = 0.0;        // spostamento fine dell'inizio, in secondi (+ = più tardi)
 };
 
 constexpr int kNumPads = 8;
@@ -41,6 +42,8 @@ struct Record
 
     double beatTime (int i) const;             // secondi del battito i (estrapola oltre la griglia)
     int beatSample (int i) const;
+    double padStart (const PadDef& d) const     { return beatTime (d.startBeat) + d.nudge; }
+    double padEnd (const PadDef& d) const       { return padStart (d) + beatTime (d.startBeat + d.numBeats) - beatTime (d.startBeat); }
     int numBeats() const { return (int) beats.size(); }
     double seconds() const { return sampleRate > 0 ? numSamples / sampleRate : 0.0; }
 

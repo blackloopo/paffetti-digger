@@ -140,6 +140,7 @@ std::shared_ptr<Record> Record::load (const juce::File& folder, juce::String& er
             p.stem = stem::fromText (v.getProperty ("stem", "full").toString());
             p.startBeat = (int) v.getProperty ("start", 0);
             p.numBeats = juce::jlimit (1, 32, (int) v.getProperty ("beats", 4));
+            p.nudge = juce::jlimit (-1.0, 1.0, (double) v.getProperty ("nudge", 0.0));
         }
         gotPads = i == kNumPads;
     }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(PaffettiDigger VERSION 0.1.0)
+project(PaffettiDigger VERSION 0.2.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,7 +20,8 @@ option(PD_BUILD_TESTS  "Compila il banco di prova (solo Linux)" OFF)
 
 juce_add_binary_data(PDBinary SOURCES
     Resources/Fonts/PressStart2P-Regular.ttf
-    Resources/Fonts/VT323-Regular.ttf)
+    Resources/Fonts/VT323-Regular.ttf
+    engine/motore.py)
 
 set(PD_SOURCES
     Source/Record.cpp
@@ -79,6 +80,6 @@ if(PD_BUILD_TESTS)
     target_include_directories(PDTest PRIVATE ${PD_DEPS} ${PD_DEPS}/signalsmith-stretch)
     target_compile_definitions(PDTest PRIVATE ${PD_DEFS} JUCE_ALSA=0 JUCE_JACK=0 JUCE_MODAL_LOOPS_PERMITTED=1
         JucePlugin_Name="Paffetti Digger" JucePlugin_IsSynth=1 JucePlugin_WantsMidiInput=1
-        JucePlugin_ProducesMidiOutput=0 JucePlugin_IsMidiEffect=0 JucePlugin_VersionString="0.1.0")
+        JucePlugin_ProducesMidiOutput=0 JucePlugin_IsMidiEffect=0 JucePlugin_VersionString="0.2.0")
     target_link_libraries(PDTest PRIVATE ${PD_LIBS})
 endif()

@@ -86,7 +86,9 @@ static void renderLayer (const juce::AudioBuffer<float>& src, double srcRate, in
 
 void renderPad (const Record& rec, const PadDef& def, const RenderSettings& rs, PadAudio& out)
 {
-    const int s0 = rec.beatSample (def.startBeat), s1 = rec.beatSample (def.startBeat + def.numBeats);
+    const int len = rec.beatSample (def.startBeat + def.numBeats) - rec.beatSample (def.startBeat);
+    const int s0 = juce::jlimit (0, juce::jmax (0, rec.numSamples - len), rec.beatSample (def.startBeat) + (int) std::lround (def.nudge * rec.sampleRate));
+    const int s1 = s0 + len;
     const double tempoRatio = rs.lockTempo ? rs.targetBpm / juce::jmax (1.0, rec.bpm) : 1.0;
     out.beats = def.numBeats;
     out.length = 0;
@@ -112,17 +114,21 @@ void renderPad (const Record& rec, const PadDef& def, const RenderSettings& rs, 
         if (out.layers[l].getNumSamples() != out.length) out.layers[l].setSize (2, out.length, true, true, false);
 }
 
-PadSet::Ptr renderAllPads (std::shared_ptr<const Record> rec, const std::array<PadDef, kNumPads>& defs,
-                           const RenderSettings& rs, const std::atomic<bool>* cancel)
+PadSet::Ptr renderAllPads (const std::array<std::shared_ptr<const Record>, kNumPads>& recs, std::shared_ptr<const Record> main,
+                           const std::array<PadDef, kNumPads>& defs, const RenderSettings& rs, const std::atomic<bool>* cancel)
 {
     PadSet::Ptr set = new PadSet();
     set->settings = rs;
-    set->record = rec;
-    if (rec == nullptr) return set;
+    set->record = main;
     for (int i = 0; i < kNumPads; ++i)
     {
         if (cancel != nullptr && cancel->load()) return nullptr;
-        renderPad (*rec, defs[(size_t) i], rs, set->pad[i]);
+        const auto& rec = recs[(size_t) i];
+        if (rec == nullptr) continue;
+        auto s = rs;
+        // RECORD'S TEMPO: un pad tenuto da un altro disco va portato al tempo del disco sul piatto
+        if (! rs.lockTempo && main != nullptr && rec != main) { s.lockTempo = true; s.targetBpm = main->bpm; }
+        renderPad (*rec, defs[(size_t) i], s, set->pad[i]);
     }
     return set;
 }

@@ -161,23 +161,24 @@ R DiggerPanel::rStep (int i, int total) const
 {
     const int col = i % 16, row = i / 16;
     const int x = 34 + col * 57 + (col / 4) * 8;
-    if (total <= 16) return { x, 896, 53, 46 };
-    return { x, 896 + row * 25, 53, 21 };
+    if (total <= 16) return { x, 896 + dy, 53, 46 };
+    return { x, 896 + dy + row * 25, 53, 21 };
 }
 
 // ---------------------------------------------------------------- forme d'onda dei pad
 void DiggerPanel::rebuildPeaks()
 {
-    auto rec = proc.getRecord();
     defs = proc.getPadDefs();
     const int bars = 46;
     for (int p = 0; p < kNumPads; ++p)
     {
         auto& v = peaks[(size_t) p];
         v.assign ((size_t) bars, 0.0f);
+        auto rec = proc.getPadRecord (p);
         if (rec == nullptr) continue;
         const auto& d = defs[(size_t) p];
-        const int s0 = rec->beatSample (d.startBeat), s1 = rec->beatSample (d.startBeat + d.numBeats);
+        const int s0 = juce::jlimit (0, rec->numSamples, (int) std::lround (rec->padStart (d) * rec->sampleRate));
+        const int s1 = juce::jlimit (0, rec->numSamples, (int) std::lround (rec->padEnd (d) * rec->sampleRate));
         if (s1 - s0 < bars) continue;
         float top = 0.02f;
         for (int b = 0; b < bars; ++b)
@@ -210,6 +211,11 @@ double DiggerPanel::stateHash() const
     h += proc.filterSource.load() * 23.0 + proc.filterEra.load() * 29.0 + proc.filterKey.load() * 31.0 + (proc.filterBpm.load() ? 37.0 : 0.0);
     h += (double) (proc.getStatus().hashCode() % 1000) + (double) (hintTicks > 0 ? hintText.hashCode() % 997 : 0);
     h += proc.canGoBack() ? 0.11 : 0.0;
+    for (int p = 0; p < kNumPads; ++p)
+    {
+        h += proc.getSlices (p) * (p + 3) * 0.7 + (proc.isHeld (p) ? (p + 1) * 41.0 : 0.0);
+        for (int e = 0; e < DiggerProcessor::envCount; ++e) h += proc.getPadEnv (p, e) * (0.001 + p * 0.0003 + e * 0.00007);
+    }
     for (int p = 0; p < kNumPads; ++p) for (int s = 0; s < DiggerProcessor::kMaxSteps; ++s) if (proc.getStep (p, s)) h += (p + 1) * (s + 2) * 0.013;
     return h;
 }
@@ -311,7 +317,8 @@ void DiggerPanel::paint (juce::Graphics& g)
     if (clip.intersects (rOverview()))       paintOverview (g);
     for (int p = 0; p < kNumPads; ++p) if (clip.intersects (rPad (p).expanded (4))) paintPad (g, p);
     if (clip.intersects (R (0, 688, W, 64))) paintStems (g);
-    if (clip.intersects (R (0, 756, W, 70))) paintNav (g);
+    if (clip.intersects (rEdit()))           paintEdit (g);
+    if (clip.intersects (R (0, 756 + dy, W, 70))) paintNav (g);
     if (clip.intersects (rSeq()))            paintSeq (g);
 }
 
@@ -457,13 +464,15 @@ void DiggerPanel::paintOverview (juce::Graphics& g)
     const int sel = proc.selectedPad;
 
     // riga di testo: cosa sta succedendo
-    juce::String left = "TAP A PAD  -  MIDI NOTES C1 TO G1";
+    juce::String left = proc.getSlices (sel) > 0 ? "PADS: C1 TO G1  -  SLICES OF PAD " + juce::String (sel + 1) + ": C2 AND UP"
+                                                 : juce::String ("TAP A PAD  -  MIDI NOTES C1 TO G1  -  DRAG A NUMBER TO MOVE ITS START");
     juce::Colour lc = pal::tan;
     const auto status = proc.getStatus();
     if (status.isNotEmpty())        { left = status; lc = pal::orange; }
     else if (hintTicks > 0)         { left = hintText; lc = pal::yellow; }
     else if (proc.isRendering())    { left = "TUNING THE PADS TO THE TEMPO..."; lc = pal::orange; }
-    else if (pickMode)              { left = "PICK: CLICK THE WAVE WHERE PAD " + juce::String (sel + 1) + " MUST START"; lc = pal::aqua; }
+    else if (pickMode)              { left = "PICK: CLICK THE WAVE WHERE PAD " + juce::String (sel + 1) + " MUST START (CMD = NO SNAP)"; lc = pal::aqua; }
+    else if (proc.getPadRecord (sel) != rec && rec != nullptr) { left = "PAD " + juce::String (sel + 1) + " IS HELD FROM ANOTHER RECORD"; lc = pal::red; }
     else if (rec == nullptr)        { left = "NOTHING LOADED YET"; }
     pixelText (g, left, { 30, 250, 800, 10 }, 7.0f, lc);
     if (rec != nullptr)
@@ -491,10 +500,15 @@ void DiggerPanel::paintOverview (juce::Graphics& g)
         g.fillRect (xOf (rec->beatTime (b)), bar ? wave.getY() : wave.getY() + 16, 1, bar ? wave.getHeight() : wave.getHeight() - 32);
     }
 
-    // il pezzo del pad scelto
+    // il pezzo del pad scelto (se viene da questo disco)
+    auto fromHere = [&] (int p) { return proc.getPadRecord (p) == rec; };
     const auto& sd = defs[(size_t) sel];
-    const int selA = xOf (rec->beatTime (sd.startBeat)), selB = xOf (rec->beatTime (sd.startBeat + sd.numBeats));
-    g.setColour (pal::ofStem (sd.stem).withAlpha (0.16f)); g.fillRect (selA, wave.getY(), juce::jmax (2, selB - selA), wave.getHeight());
+    int selA = -100, selB = -100;
+    if (fromHere (sel))
+    {
+        selA = xOf (rec->padStart (sd)); selB = xOf (rec->padEnd (sd));
+        g.setColour (pal::ofStem (sd.stem).withAlpha (0.16f)); g.fillRect (selA, wave.getY(), juce::jmax (2, selB - selA), wave.getHeight());
+    }
 
     // forma d'onda a barrette
     const int n = wave.getWidth() / 5;
@@ -512,31 +526,38 @@ void DiggerPanel::paintOverview (juce::Graphics& g)
         g.setColour (inSel ? pal::cream : pal::orange);
         g.fillRect (x, wave.getCentreY() - h / 2, 3, h);
     }
+    // fette del pad scelto
+    if (const int ns = proc.getSlices (sel); ns > 0 && fromHere (sel))
+        for (int k = 1; k < ns; ++k)
+        {
+            g.setColour (pal::cream.withAlpha (0.8f));
+            g.fillRect (selA + (selB - selA) * k / ns, wave.getY() + 4, 1, wave.getHeight() - 8);
+        }
 
     // targhette dei pad
     auto mk = rMarkers();
     auto marker = [&] (int p)
     {
         const auto& d = defs[(size_t) p];
-        const int x = juce::jlimit (mk.getX(), mk.getRight() - 16, xOf (rec->beatTime (d.startBeat)));
+        const int x = juce::jlimit (mk.getX(), mk.getRight() - 16, xOf (rec->padStart (d)));
         R m (x, mk.getY() + 1, 16, 16);
         if (p == sel) { g.setColour (pal::cream); g.fillRect (m.expanded (2)); }
         g.setColour (pal::ofStem (d.stem)); g.fillRect (m);
         g.setColour (pal::edge); g.drawRect (m, 1);
         pixelText (g, juce::String (p + 1), m.translated (1, 1), 8.0f, pal::bg, J::centred);
         g.setColour (pal::ofStem (d.stem).withAlpha (p == sel ? 0.9f : 0.45f));
-        g.fillRect (xOf (rec->beatTime (d.startBeat)), mk.getBottom(), 2, wave.getY() - mk.getBottom() + (p == sel ? wave.getHeight() : 6));
+        g.fillRect (xOf (rec->padStart (d)), mk.getBottom(), 2, wave.getY() - mk.getBottom() + (p == sel ? wave.getHeight() : 6));
     };
-    for (int p = 0; p < kNumPads; ++p) if (p != sel) marker (p);
-    marker (sel);
+    for (int p = 0; p < kNumPads; ++p) if (p != sel && fromHere (p)) marker (p);
+    if (fromHere (sel)) marker (sel);
 
     // dove sta suonando ogni pad
     for (int p = 0; p < kNumPads; ++p)
     {
         const float pos = proc.padPosition (p);
-        if (pos < 0.0f) continue;
+        if (pos < 0.0f || ! fromHere (p)) continue;
         const auto& d = defs[(size_t) p];
-        const double t0 = rec->beatTime (d.startBeat), t1 = rec->beatTime (d.startBeat + d.numBeats);
+        const double t0 = rec->padStart (d), t1 = rec->padEnd (d);
         g.setColour (juce::Colours::white); g.fillRect (xOf (t0 + (t1 - t0) * pos) - 1, wave.getY(), 2, wave.getHeight());
     }
 }
@@ -549,7 +570,9 @@ void DiggerPanel::paintPad (juce::Graphics& g, int p)
     const auto col = pal::ofStem (d.stem);
     const float pos = proc.padPosition (p);
     const bool playing = pos >= 0.0f;
-    auto rec = proc.getRecord();
+    auto rec = proc.getPadRecord (p);
+    const bool heldPad = proc.isHeld (p);
+    const bool foreign = rec != nullptr && rec != proc.getRecord();
 
     g.setColour (pal::edge); g.fillRect (r.translated (0, 3));
     g.setColour (sel ? pal::body : pal::panel); g.fillRect (r);
@@ -561,8 +584,14 @@ void DiggerPanel::paintPad (juce::Graphics& g, int p)
     g.setColour (col); g.fillRect (strip);
     g.setColour (col.darker (0.35f)); g.fillRect (strip.getX(), strip.getBottom() - 2, strip.getWidth(), 2);
     pixelText (g, juce::String (p + 1), { strip.getX() + 7, strip.getY() + 1, 30, 18 }, 11.0f, pal::bg);
+    {
+        auto h = rPadHold (p);
+        g.setColour (heldPad ? pal::red : col.darker (0.3f)); g.fillRect (h);
+        g.setColour (pal::edge); g.drawRect (h, 1);
+        pixelText (g, "HOLD", h.reduced (3, 0), 6.0f, heldPad ? pal::cream : pal::bg, J::centred);
+    }
     pixelText (g, juce::String (stem::label (d.stem)) + " " + padLengthText (d.numBeats) + " v",
-               { strip.getX() + 44, strip.getY() + 1, strip.getWidth() - 50, 18 }, 7.0f, pal::bg, J::centredRight);
+               { strip.getX() + 76, strip.getY() + 1, strip.getWidth() - 82, 18 }, 7.0f, pal::bg, J::centredRight);
 
     // forma d'onda del loop
     auto w = rPadWave (p);
@@ -580,6 +609,19 @@ void DiggerPanel::paintPad (juce::Graphics& g, int p)
         const bool done = playing && (float) b / (float) n < pos;
         g.setColour (done ? juce::Colours::white : col);
         g.fillRect (x0 + b * step, in.getCentreY() - h / 2, juce::jmax (1, step - 1), h);
+    }
+    if (const int ns = proc.getSlices (p); ns > 0)
+        for (int k = 1; k < ns; ++k)
+        {
+            const int x = in.getX() + in.getWidth() * k / ns;
+            g.setColour (pal::screen); g.fillRect (x - 1, w.getY() + 2, 3, w.getHeight() - 4);
+            g.setColour (pal::cream.withAlpha (k % 4 == 0 ? 0.95f : 0.6f)); g.fillRect (x, w.getY() + 2, 1, 5); g.fillRect (x, w.getBottom() - 7, 1, 5);
+        }
+    if (foreign)
+    {
+        R tag (w.getX() + 3, w.getY() + 3, w.getWidth() - 6, 12);
+        g.setColour (pal::bg.withAlpha (0.8f)); g.fillRect (tag);
+        pixelText (g, "FROM " + rec->title.toUpperCase(), tag.reduced (3, 0), 6.0f, pal::red);
     }
     if (emptyStem) pixelText (g, "NO " + juce::String (stem::label (d.stem)) + " IN THIS RECORD", w.reduced (6, 0), 6.0f, pal::tan, J::centred);
     if (playing) { g.setColour (juce::Colours::white); g.fillRect (in.getX() + juce::roundToInt (pos * (float) in.getWidth()) - 1, w.getY() + 2, 2, w.getHeight() - 4); }
@@ -612,16 +654,59 @@ void DiggerPanel::paintStems (juce::Graphics& g)
     }
 
     panelBox (g, rTone());
-    pixelText (g, "DARK", { 662, 692, 30, 56 }, 6.0f, pal::tan);
+    pixelText (g, "DARK", { 664, 692, 34, 56 }, 6.0f, pal::tan);
     fader (g, rToneSlider(), par ("tone"), true);
-    pixelText (g, "BRIGHT", { 769, 692, 40, 56 }, 6.0f, pal::tan);
+    pixelText (g, "BRIGHT", { 934, 692, 44, 56 }, 6.0f, pal::tan);
+}
 
-    panelBox (g, rLen());
+void DiggerPanel::paintEdit (juce::Graphics& g)
+{
     const int sel = proc.selectedPad;
-    pixelText (g, "PAD " + juce::String (sel + 1), { 831, 704, 52, 10 }, 7.0f, pal::ofStem (defs[(size_t) sel].stem));
-    pixelText (g, padLengthText (defs[(size_t) sel].numBeats), { 831, 722, 52, 10 }, 6.0f, pal::tan);
+    const auto& d = defs[(size_t) sel];
+    const auto col = pal::ofStem (d.stem);
+    panelBox (g, rEdit());
+    R tag (30, 770, 70, 46);
+    g.setColour (col); g.fillRect (tag);
+    g.setColour (pal::edge); g.drawRect (tag, 2);
+    pixelText (g, "PAD", { 36, 774, 60, 12 }, 7.0f, pal::bg, J::centred);
+    pixelText (g, juce::String (sel + 1), { 36, 788, 60, 22 }, 16.0f, pal::bg, J::centred);
+
+    pixelText (g, "START", { 110, 768, 80, 12 }, 6.0f, pal::tan);
+    pixelText (g, "LENGTH", { 382, 768, 88, 12 }, 6.0f, pal::tan);
+    pixelText (g, "SLICE", { 480, 768, 96, 12 }, 6.0f, pal::tan);
+    btn (g, rNudge (0), "<<", pal::cream, false, 7.0f);
+    btn (g, rNudge (1), "<", pal::cream, false, 7.0f);
+    btn (g, rNudge (2), ">", pal::cream, false, 7.0f);
+    btn (g, rNudge (3), ">>", pal::cream, false, 7.0f);
+    {
+        auto t = rNudgeText();
+        g.setColour (pal::screen); g.fillRect (t);
+        g.setColour (pal::rim); g.drawRect (t, 1);
+        const double ms = d.nudge * 1000.0;
+        vtText (g, std::abs (ms) < 0.05 ? juce::String ("ON THE GRID") : (ms > 0 ? "+" : "") + juce::String (ms, 1) + " MS", t.reduced (6, 0), 21.0f,
+                std::abs (ms) < 0.05 ? pal::tan : pal::yellow, J::centred);
+    }
     btn (g, rHalf(), "/2", pal::cream, false, 8.0f);
     btn (g, rDouble(), "x2", pal::cream, false, 8.0f);
+    pixelText (g, padLengthText (d.numBeats), { 418, 768, 56, 12 }, 6.0f, pal::cream, J::centredRight);
+    const int ns = proc.getSlices (sel);
+    btn (g, rSlice(), ns == 0 ? juce::String ("OFF") : juce::String (ns) + " SLICES", pal::aqua, ns > 0, 7.0f);
+    toggle (g, rHold(), "HOLD", pal::red, proc.isHeld (sel), 7.0f);
+
+    static const char* names[DiggerProcessor::envCount] = { "ATTACK", "DECAY", "SUSTAIN", "RELEASE", "VOLUME" };
+    for (int k = 0; k < DiggerProcessor::envCount; ++k)
+    {
+        const float v = proc.getPadEnv (sel, k);
+        juce::String vt;
+        if (k == DiggerProcessor::envSustain) vt = juce::String (juce::roundToInt (v * 100.0f)) + "%";
+        else if (k == DiggerProcessor::envVolume) vt = (v > 0.05f ? "+" : "") + juce::String (v, 1) + "DB";
+        else vt = v >= 1000.0f ? juce::String (v / 1000.0f, 2) + "S" : juce::String (juce::roundToInt (v)) + "MS";
+        auto r = rEnv (k);
+        pixelText (g, names[k], { r.getX(), r.getY(), r.getWidth(), 10 }, 5.0f, pal::tan, J::centred);
+        vtText (g, vt, { r.getX(), r.getY() + 10, r.getWidth(), 18 }, 18.0f, pal::yellow, J::centred);
+        fader (g, rEnvSlider (k), std::pow ((v - DiggerProcessor::envMin (k)) / (DiggerProcessor::envMax (k) - DiggerProcessor::envMin (k)),
+                                            k <= DiggerProcessor::envDecay || k == DiggerProcessor::envRelease ? 1.0f / 3.0f : 1.0f));
+    }
 }
 
 void DiggerPanel::paintNav (juce::Graphics& g)
@@ -638,19 +723,20 @@ void DiggerPanel::paintNav (juce::Graphics& g)
     const int ready = crate.numReady();
     for (int i = 0; i < 3; ++i)
     {
-        R sq (754 + i * 17, 771, 12, 12);
+        R sq (754 + i * 17, 771 + dy, 12, 12);
         if (i < ready) { g.setColour (pal::green); g.fillRect (sq); }
         else { g.setColour (pal::green.withAlpha (0.55f)); g.drawRect (sq, 2); }
     }
-    vtText (g, juce::String (ready) + " READY", { 810, 765, 80, 24 }, 22.0f, pal::yellow);
+    vtText (g, juce::String (ready) + " NEW READY", { 810, 765 + dy, 90, 24 }, 22.0f, pal::yellow);
     juce::String right; float prog = 0.0f;
     if (! crate.engineLooksValid())     right = "NO ENGINE";
     else if (crate.isDigging())         { prog = (float) crate.digProgress(); right = "NEXT " + juce::String (juce::roundToInt (prog * 100.0f)) + "%"; }
     else if (! crate.getAutoDig())      right = "AUTO DIG OFF";
     else if (crate.lastMessage().isNotEmpty()) right = "ENGINE ERROR";
+    if (right == "ENGINE ERROR") pixelText (g, "CLICK FOR DETAILS", { 754, 807 + dy, 216, 10 }, 5.0f, pal::red);
     else                                right = ready >= 3 ? "CRATE FULL" : "STARTING";
-    pixelText (g, right, { 886, 771, 86, 12 }, 6.0f, right == "ENGINE ERROR" || right == "NO ENGINE" ? pal::red : pal::tan, J::centredRight);
-    R bar (754, 795, 216, 10);
+    pixelText (g, right, { 896, 771 + dy, 76, 12 }, 6.0f, right == "ENGINE ERROR" || right == "NO ENGINE" ? pal::red : pal::tan, J::centredRight);
+    R bar (754, 795 + dy, 216, 10);
     g.setColour (pal::edge); g.fillRect (bar);
     g.setColour (pal::rim.brighter (0.2f)); g.drawRect (bar, 1);
     g.setColour (pal::orange); g.fillRect (bar.reduced (2).withWidth (juce::roundToInt (prog * (float) (bar.getWidth() - 4))));
@@ -673,10 +759,10 @@ void DiggerPanel::paintSeq (juce::Graphics& g)
         if (proc.padHasSteps (p)) { g.setColour (p == sel ? pal::bg : col); g.fillRect (f.getCentreX() - 8, f.getBottom() - 9, 16, 3); }
     }
 
-    pixelText (g, "SWING", { 498, 842, 44, 42 }, 7.0f, pal::tan);
+    pixelText (g, "SWING", { 498, 842 + dy, 44, 42 }, 7.0f, pal::tan);
     const float sw = par ("swing");
     fader (g, rSwingSlider(), (sw - 50.0f) / 25.0f);
-    vtText (g, juce::String (juce::roundToInt (sw)) + "%", { 646, 842, 48, 42 }, 24.0f, pal::yellow, J::centredRight);
+    vtText (g, juce::String (juce::roundToInt (sw)) + "%", { 646, 842 + dy, 48, 42 }, 24.0f, pal::yellow, J::centredRight);
 
     const int total = proc.numSteps();
     btn (g, rBars (0), "1 BAR", pal::yellow, total == 16, 7.0f);
@@ -706,7 +792,7 @@ void DiggerPanel::paintSeq (juce::Graphics& g)
     if (! seqOn)
     {
         g.setColour (pal::panel.withAlpha (0.62f));
-        g.fillRect (R (118, 838, 856, 114));
+        g.fillRect (R (118, 838 + dy, 856, 114));
     }
 }
 
@@ -720,18 +806,34 @@ void DiggerPanel::beginFader (const char* id, R track, const juce::MouseEvent& e
     mouseDrag (e);
 }
 
-void DiggerPanel::pickAt (int x)
+// sposta l'inizio del pad scelto nel punto x della forma d'onda grande (calamitato ai sedicesimi, o libero)
+void DiggerPanel::moveStartTo (int x, bool snap)
 {
     auto rec = proc.getRecord();
-    if (rec == nullptr || rec->numBeats() < 2) return;
+    const int sel = proc.selectedPad;
+    if (rec == nullptr || rec->numBeats() < 2 || proc.getPadRecord (sel) != rec) return;
     auto wave = rOverWave();
     const double t = juce::jlimit (0.0, 1.0, (double) (x - wave.getX()) / wave.getWidth()) * rec->seconds();
-    int best = 0; double bd = 1.0e9;
-    for (int b = 0; b < rec->numBeats(); ++b) { const double dd = std::abs (rec->beatTime (b) - t); if (dd < bd) { bd = dd; best = b; } }
-    auto d = defs[(size_t) proc.selectedPad];
-    if (d.startBeat == best) return;
-    d.startBeat = best;
-    proc.setPadDef (proc.selectedPad, d);
+    int b = 0;
+    while (b + 1 < rec->numBeats() && rec->beatTime (b + 1) <= t) ++b;
+    const double per = rec->beatTime (b + 1) - rec->beatTime (b);
+    double frac = (t - rec->beatTime (b)) / juce::jmax (0.05, per);
+    if (snap) frac = std::round (frac * 4.0) / 4.0;
+    if (frac >= 1.0) { ++b; frac = 0.0; }
+    auto d = defs[(size_t) sel];
+    d.startBeat = b;
+    d.nudge = frac * per;
+    if (d.startBeat == defs[(size_t) sel].startBeat && std::abs (d.nudge - defs[(size_t) sel].nudge) < 0.0005) return;
+    defs[(size_t) sel] = d;
+    proc.setPadDef (sel, d);
+}
+
+int DiggerPanel::sliceAt (int pad, juce::Point<int> p) const
+{
+    const int ns = proc.getSlices (pad);
+    auto in = rPadWave (pad).reduced (5, 4);
+    if (ns <= 0 || ! rPadWave (pad).contains (p)) return -1;
+    return juce::jlimit (0, ns - 1, (p.x - in.getX()) * ns / juce::jmax (1, in.getWidth()));
 }
 
 void DiggerPanel::mouseDown (const juce::MouseEvent& e)
@@ -775,15 +877,17 @@ void DiggerPanel::mouseDown (const juce::MouseEvent& e)
         auto rec = proc.getRecord();
         bool onMarker = false;
         if (rec != nullptr && rMarkers().expanded (0, 2).contains (p))
-            for (int i = kNumPads - 1; i >= 0 && ! onMarker; --i)
+            for (int k = kNumPads; k >= 0 && ! onMarker; --k)
             {
-                const int x = juce::jlimit (30, 954, 30 + juce::roundToInt (rec->beatTime (defs[(size_t) i].startBeat) / juce::jmax (0.1, rec->seconds()) * 940.0));
-                if (p.x >= x - 2 && p.x <= x + 18) { selectPad (i); onMarker = true; }
+                const int i = k == kNumPads ? sel : k;              // prima quello scelto (sta sopra)
+                if (proc.getPadRecord (i) != rec) continue;
+                const int x = juce::jlimit (30, 954, 30 + juce::roundToInt (rec->padStart (defs[(size_t) i]) / juce::jmax (0.1, rec->seconds()) * 940.0));
+                if (p.x >= x - 2 && p.x <= x + 18) { selectPad (i); onMarker = true; drag = Drag::overview; dragPad = i; }
             }
         if (! onMarker && rOverWave().contains (p))
         {
-            if (pickMode) { drag = Drag::overview; pickAt (p.x); }
-            else hint ("TURN ON PICK TO MOVE WHERE PAD " + juce::String (sel + 1) + " STARTS");
+            if (pickMode) { drag = Drag::overview; moveStartTo (p.x, ! e.mods.isCommandDown()); }
+            else hint ("DRAG THE NUMBER OF A PAD, OR TURN ON PICK, TO MOVE WHERE IT STARTS");
         }
     }
 
@@ -792,6 +896,21 @@ void DiggerPanel::mouseDown (const juce::MouseEvent& e)
     else if (rToneSlider().expanded (4, 8).contains (p))   beginFader ("tone", rToneSlider(), e);
     else if (hit (rHalf()))         proc.scalePadLength (sel, false);
     else if (hit (rDouble()))       proc.scalePadLength (sel, true);
+    else if (hit (rNudge (0)) || hit (rNudge (3)))
+    {
+        // un sedicesimo di battuta
+        if (auto pr = proc.getPadRecord (sel))
+        {
+            const auto& d = defs[(size_t) sel];
+            const double sixteenth = (pr->beatTime (d.startBeat + 1) - pr->beatTime (d.startBeat)) / 4.0;
+            proc.nudgePad (sel, rNudge (0).contains (p) ? -sixteenth : sixteenth);
+        }
+    }
+    else if (hit (rNudge (1)))      proc.nudgePad (sel, -0.002);
+    else if (hit (rNudge (2)))      proc.nudgePad (sel, 0.002);
+    else if (hit (rSlice()))        { const int ns = proc.getSlices (sel); proc.setSlices (sel, ns == 0 ? 4 : (ns == 4 ? 8 : (ns == 8 ? 16 : 0))); }
+    else if (hit (rHold()))         proc.setHeld (sel, ! proc.isHeld (sel));
+    else if (hit (rCrate()))        showCrateInfo();
     else if (hit (rBack()))         proc.previousRecord();
     else if (hit (rNext()))         proc.nextRecord();
 
@@ -804,6 +923,8 @@ void DiggerPanel::mouseDown (const juce::MouseEvent& e)
     else if (hit (rSeqMidi()))      drag = Drag::seqMidi;
     else
     {
+        for (int k = 0; k < DiggerProcessor::envCount; ++k)
+            if (rEnv (k).contains (p)) { drag = Drag::envFader; dragEnv = k; mouseDrag (e); }
         for (int s = 0; s < stem::count; ++s)
         {
             if (hit (rStem (s))) flip (kMuteIds[s]);
@@ -817,7 +938,9 @@ void DiggerPanel::mouseDown (const juce::MouseEvent& e)
                 dragPad = i;
                 if (hit (rPadWav (i)))          { selectPad (i); drag = Drag::wav; }
                 else if (hit (rPadMidi (i)))    { selectPad (i); drag = Drag::midi; }
+                else if (rPadHold (i).contains (p)) { selectPad (i); proc.setHeld (i, ! proc.isHeld (i)); }
                 else if (rPadTag (i).contains (p)) { selectPad (i); showStemMenu (i); }
+                else if (const int sl = sliceAt (i, p); sl >= 0) { selectPad (i); dragSlice = sl; proc.sliceOnFromUI (i, sl); drag = Drag::slice; }
                 else { selectPad (i); proc.padOnFromUI (i); drag = Drag::pad; }
             }
         }
@@ -834,7 +957,18 @@ void DiggerPanel::mouseDrag (const juce::MouseEvent& e)
         const float norm = juce::jlimit (0.0f, 1.0f, (float) (e.x - dragTrack.getX() - 7) / (float) (dragTrack.getWidth() - 14));
         dragParam->setValueNotifyingHost (norm);
     }
-    else if (drag == Drag::overview) pickAt (e.x);
+    else if (drag == Drag::overview && (e.getDistanceFromDragStart() > 2 || pickMode)) moveStartTo (e.x, ! e.mods.isCommandDown());
+    else if (drag == Drag::envFader && dragEnv >= 0)
+    {
+        const int k = dragEnv, sel = proc.selectedPad;
+        auto t = rEnvSlider (k);
+        float norm = juce::jlimit (0.0f, 1.0f, (float) (e.x - t.getX() - 7) / (float) (t.getWidth() - 14));
+        if (k <= DiggerProcessor::envDecay || k == DiggerProcessor::envRelease) norm = norm * norm * norm;     // più precisione sui tempi corti
+        float v = DiggerProcessor::envMin (k) + norm * (DiggerProcessor::envMax (k) - DiggerProcessor::envMin (k));
+        if (k == DiggerProcessor::envVolume) v = std::round (v * 2.0f) / 2.0f;
+        proc.setPadEnv (sel, k, v);
+        repaint (rEdit());
+    }
     else if ((drag == Drag::wav || drag == Drag::midi || drag == Drag::seqMidi) && e.getDistanceFromDragStart() > 6)
     {
         const auto what = drag;
@@ -851,6 +985,7 @@ void DiggerPanel::mouseUp (const juce::MouseEvent&)
 {
     if (drag == Drag::fader && dragParam != nullptr) dragParam->endChangeGesture();
     if (drag == Drag::pad && dragPad >= 0) proc.padOffFromUI (dragPad);
+    if (drag == Drag::slice && dragPad >= 0) proc.sliceOffFromUI (dragPad, dragSlice);
     if (drag == Drag::wav || drag == Drag::midi || drag == Drag::seqMidi) hint ("DRAG IT INTO A TRACK OF LIVE");
     drag = Drag::none; dragParam = nullptr; pressedRect = {};
     repaint();
@@ -860,6 +995,12 @@ void DiggerPanel::mouseDoubleClick (const juce::MouseEvent& e)
 {
     const auto p = e.getPosition();
     if (rPitchSlider().expanded (4, 6).contains (p))        setPar ("pitch", 0.0f);
+    else if (rNudgeText().contains (p))                     proc.resetNudge (proc.selectedPad);
+    else if (rEdit().contains (p))
+    {
+        for (int k = 0; k < DiggerProcessor::envCount; ++k)
+            if (rEnv (k).contains (p)) proc.setPadEnv (proc.selectedPad, k, DiggerProcessor::envDefault (k));
+    }
     else if (rToneSlider().expanded (4, 8).contains (p))    setPar ("tone", 0.5f);
     else if (rSwingSlider().expanded (4, 8).contains (p))   setPar ("swing", 50.0f);
 }
@@ -910,6 +1051,20 @@ void DiggerPanel::showKept()
     juce::Component::SafePointer<DiggerPanel> safe (this);
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withTargetScreenArea (localAreaToGlobal (rKept())),
                      [safe, list] (int r) { if (safe != nullptr && r > 0 && r <= list.size()) safe->proc.openRecord (list[r - 1]); });
+}
+
+void DiggerPanel::showCrateInfo()
+{
+    auto& c = proc.crate;
+    juce::String msg;
+    msg << "READY = records the engine has already prepared (stems + loops) and you have not heard yet.\n"
+        << "NEXT RECORD takes the first of them, while the engine digs new ones in the background "
+        << "(about 3 minutes each) to keep 3 ready.\n\n"
+        << "Records prepared so far: " << c.numRecords() << ", new: " << c.numReady() << ", kept: " << c.numKept() << "\n"
+        << "Engine folder: " << (c.getEngineFolder() == juce::File() ? juce::String ("not set") : c.getEngineFolder().getFullPathName()) << "\n";
+    if (c.lastErrorDetail().isNotEmpty())
+        msg << "\nLAST ENGINE ERROR:\n" << c.lastErrorDetail() << "\n(full text in ultimo_errore.txt, in the engine folder)";
+    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::NoIcon, "THE CRATE", msg, "OK", this);
 }
 
 void DiggerPanel::showSettings()

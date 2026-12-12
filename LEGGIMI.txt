@@ -11,9 +11,23 @@ Rescan dei plugin, poi lo trovi tra gli strumenti: "Paffetti Digger" (Black Loop
 Al primo avvio cerca da solo la cartella "Paffetti Digger Motore" sui dischi collegati
 (T7 Shield compreso). Se non la trova: pulsante impostazioni in alto a destra > Choose the engine folder.
 
+IL MOTORE
+Questa versione aggiorna da sola motore.py nella cartella del motore (la vecchia resta come motore_vecchio.py).
+Il motore nuovo calcola il tempo preciso e la griglia dentro ogni disco e sceglie i loop per ogni stem.
+I dischi preparati con il motore vecchio funzionano ancora, ma la griglia è meno precisa:
+li puoi sistemare con START, oppure cancellarli dalla cartella render del motore.
+READY = dischi già preparati e non ancora ascoltati. Il motore ne tiene pronti 3 (circa 3 minuti l'uno).
+Clic sul riquadro READY: spiegazione e, se c'è, il testo dell'ultimo errore del motore.
+
 SUONARE
 Pad 1-8 = note MIDI C1 ... G1, oppure clic sui pad.
 LOOP / TRIG, GATE, PITCH, TAPE, RECORD'S TEMPO, mute e solo degli stem.
 PICK acceso: clic sulla forma d'onda grande per spostare l'inizio del pad scelto.
 WAV e MIDI: trascinali in una traccia di Live.
+Riga del pad scelto:
+  START  << >> = un sedicesimo di battuta, < > = 2 millisecondi, doppio clic sul numero = torna sulla griglia.
+  Puoi anche trascinare il numero del pad sulla forma d'onda grande (Cmd = senza calamita).
+  LENGTH /2 x2, SLICE (4, 8, 16 fette: le fette del pad scelto suonano da C2 in su, o cliccandole),
+  HOLD (il pad resta col suo disco quando cambi disco), ATTACK DECAY SUSTAIN RELEASE VOLUME
+  (doppio clic = valore iniziale).
 Sequencer in basso: SEQ ON, scegli il pad, accendi i passi, SWING, 1 o 2 battute.

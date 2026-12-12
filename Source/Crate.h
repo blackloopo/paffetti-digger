@@ -49,6 +49,8 @@ public:
     bool isDigging() const                       { return digging.load(); }
     double digProgress() const;                  // 0..1, stimato sul tempo dei render precedenti
     juce::String lastMessage() const;
+    juce::String lastErrorDetail() const;        // le ultime righe scritte dal motore quando ha dato errore
+    int lastEngineUpdate() const                 { return engineUpdated.load(); }   // 1 = motore.py aggiornato all'apertura
 
     std::function<void()> onChange;              // chiamato sul thread dei messaggi
 
@@ -57,6 +59,7 @@ private:
     void loadState();
     void saveState() const;
     void notifyChange();
+    void updateEngineScript();
     juce::File stateFile() const;
 
     mutable juce::CriticalSection lock;
@@ -64,7 +67,8 @@ private:
     juce::Array<juce::File> records;             // cartelle con info.json, dalla più vecchia
     juce::StringArray seen, kept;
     DigFilters filters;
-    juce::String message;
+    juce::String message, errorDetail;
+    std::atomic<int> engineUpdated { 0 };
 
     std::atomic<bool> autoDig { true }, digging { false };
     std::atomic<double> digStartMs { 0.0 }, expectedSec { 200.0 };

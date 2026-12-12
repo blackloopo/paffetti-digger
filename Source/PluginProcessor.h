@@ -54,10 +54,32 @@ public:
     std::array<PadDef, kNumPads> getPadDefs() const;
     void setPadDef (int pad, PadDef);
     void scalePadLength (int pad, bool doubleIt);
+    // HOLD: il pad tiene il suo disco anche quando si cambia disco
+    bool isHeld (int pad) const;
+    void setHeld (int pad, bool);
+    std::shared_ptr<const Record> getPadRecord (int pad) const;    // il disco da cui viene il pad
+
+    // SLICE: il pad diviso in 4, 8 o 16 fette (0 = intero). Le fette del pad scelto: note da C2 in su
+    int getSlices (int pad) const               { return padSlices[(size_t) pad].load(); }
+    void setSlices (int pad, int n)             { padSlices[(size_t) pad].store (n == 4 || n == 8 || n == 16 ? n : 0); }
+    void sliceOnFromUI (int pad, int slice);
+    void sliceOffFromUI (int pad, int slice);
+    static constexpr int kFirstSliceNote = 48;      // C2
+
+    void nudgePad (int pad, double seconds);         // sposta l'inizio di un pad (anche di pochi millisecondi)
+    void resetNudge (int pad);
+
+    // inviluppo e volume di ogni pad: 0 attacco ms, 1 decadimento ms, 2 sustain 0..1, 3 rilascio ms, 4 volume dB
+    enum { envAttack = 0, envDecay, envSustain, envRelease, envVolume, envCount };
+    static float envMin (int k)        { static const float v[envCount] { 0.0f, 0.0f, 0.0f, 0.0f, -24.0f }; return v[k]; }
+    static float envMax (int k)        { static const float v[envCount] { 2000.0f, 4000.0f, 1.0f, 4000.0f, 6.0f }; return v[k]; }
+    static float envDefault (int k)    { static const float v[envCount] { 2.0f, 0.0f, 1.0f, 10.0f, 0.0f }; return v[k]; }
+    float getPadEnv (int pad, int k) const        { return padEnv[(size_t) pad][(size_t) k].load(); }
+    void setPadEnv (int pad, int k, float v)      { padEnv[(size_t) pad][(size_t) k].store (juce::jlimit (envMin (k), envMax (k), v)); }
     void padOnFromUI (int pad);
     void padOffFromUI (int pad);
     float padPosition (int pad) const  { return padPos[(size_t) pad].load(); }     // 0..1 mentre suona, -1 fermo
-    int selectedPad = 0;               // solo interfaccia
+    std::atomic<int> selectedPad { 0 };            // pad scelto nell'interfaccia (le fette suonano da C2 in su)
     float uiScale = 0.8f;              // grandezza della finestra (1 = 1000 x 976)
 
     // ---- sequencer: 16 passi per battuta, una o due battute, un disegno per ogni pad
@@ -95,7 +117,7 @@ private:
     void run() override;                              // thread di caricamento e render
     void markDirty();
     RenderSettings currentSettings() const;
-    void startVoice (int pad, bool loop, bool held);
+    void startVoice (int pad, bool loop, bool held, int slice = -1);
     void releasePad (int pad);
     bool padIsLatched (int pad) const;
     void renderSegment (juce::AudioBuffer<float>&, int start, int num);
@@ -124,8 +146,15 @@ private:
     // audio pronto: il thread di render lo consegna, il thread audio lo prende senza bloccarsi
     juce::SpinLock setLock;
     PadSet::Ptr incoming, live, trash;
+    void pushUi (bool on, int pad, int slice);
 
-    struct Voice { bool active = false; int pad = 0; double pos = 0; float env = 0; bool releasing = false, loop = false, held = false; int age = 0; };
+    struct Voice { bool active = false; int pad = 0; double pos = 0; float env = 0; int stage = 0; bool releasing = false, loop = false, held = false; int age = 0;
+                   int slice = -1; float sliceA = 0.0f, sliceB = 1.0f; };
+    std::array<std::atomic<int>, kNumPads> padSlices;
+    std::array<std::shared_ptr<const Record>, kNumPads> padRecs;    // protetti da stateLock
+    std::array<bool, kNumPads> held {};
+    std::array<juce::File, kNumPads> pendingHeld;                   // dischi dei pad tenuti, da ricaricare all'apertura del progetto
+    std::array<std::array<std::atomic<float>, envCount>, kNumPads> padEnv;
     std::array<Voice, 16> voices;
     int voiceClock = 0;
     float stemGain[stem::count] { 1, 1, 1, 1 };
@@ -138,7 +167,7 @@ private:
 
     // eventi dall'interfaccia (click sui pad)
     juce::AbstractFifo uiFifo { 64 };
-    struct UiEvent { bool on; int pad; };
+    struct UiEvent { bool on; int pad; int slice; };
     std::array<UiEvent, 64> uiEvents;
 
     std::atomic<double> hostBpm { 120.0 }, sr { 44100.0 };
