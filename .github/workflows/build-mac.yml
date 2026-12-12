@@ -1,0 +1,113 @@
+name: Compila per Mac
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scarica JUCE e le librerie di time-stretch
+        run: |
+          git clone --depth 1 --branch 8.0.10 https://github.com/juce-framework/JUCE.git JUCE
+          mkdir -p deps
+          git clone https://github.com/Signalsmith-Audio/signalsmith-stretch.git deps/signalsmith-stretch
+          (cd deps/signalsmith-stretch && git checkout 88061fd)
+          git clone --depth 1 --branch 0.6.6 https://github.com/Signalsmith-Audio/linear.git deps/signalsmith-linear
+
+      - name: Configura
+        id: cfg
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 2>&1 | tee log-configura.txt
+
+      - name: Compila
+        id: build
+        run: |
+          set -o pipefail
+          cmake --build build --config Release -j 3 2>&1 | tee log-compila.txt
+
+      - name: Firma
+        id: sign
+        run: |
+          set -e
+          exec > >(tee log-firma.txt) 2>&1
+          ART=build/PaffettiDigger_artefacts/Release
+          for B in "$ART/VST3/Paffetti Digger.vst3" "$ART/AU/Paffetti Digger.component"; do
+            codesign --force --deep --sign - "$B"
+            codesign --verify --deep --strict "$B"
+          done
+          lipo -info "$ART/VST3/Paffetti Digger.vst3/Contents/MacOS/Paffetti Digger"
+
+      - name: Test Apple auval (Audio Unit)
+        id: auval
+        continue-on-error: true
+        timeout-minutes: 6
+        run: |
+          set -o pipefail
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "build/PaffettiDigger_artefacts/Release/AU/Paffetti Digger.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          sleep 3
+          auval -v aumu Pdig Blkl 2>&1 | tee log-auval.txt
+          grep -q "AU VALIDATION SUCCEEDED" log-auval.txt
+
+      - name: Test pluginval (VST3, apre anche l'interfaccia)
+        id: pluginval
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          curl -sSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+          unzip -q pluginval.zip
+          ./pluginval.app/Contents/MacOS/pluginval --strictness-level 5 --validate-in-process \
+            --timeout-ms 120000 "build/PaffettiDigger_artefacts/Release/VST3/Paffetti Digger.vst3" 2>&1 | tee log-pluginval.txt
+
+      - name: Installer e zip
+        id: zip
+        run: |
+          set -e
+          ART=build/PaffettiDigger_artefacts/Release
+          VER=$(grep -m1 -oE 'VERSION [0-9.]+' CMakeLists.txt | cut -d' ' -f2)
+          rm -rf pkgroot && mkdir -p "pkgroot/Library/Audio/Plug-Ins/VST3" "pkgroot/Library/Audio/Plug-Ins/Components"
+          cp -R "$ART/VST3/Paffetti Digger.vst3" "pkgroot/Library/Audio/Plug-Ins/VST3/"
+          cp -R "$ART/AU/Paffetti Digger.component" "pkgroot/Library/Audio/Plug-Ins/Components/"
+          pkgbuild --analyze --root pkgroot comp.plist
+          python3 -c "import plistlib,sys; f=sys.argv[1]; d=plistlib.load(open(f,'rb')); [e.__setitem__('BundleIsRelocatable', False) for e in d]; plistlib.dump(d, open(f,'wb'))" comp.plist
+          mkdir -p "pkg/Paffetti Digger"
+          pkgbuild --root pkgroot --component-plist comp.plist --identifier com.blackloops.paffettidigger \
+            --version "$VER" --install-location / "pkg/Paffetti Digger/Paffetti Digger Installer.pkg"
+          cp LEGGIMI.txt "pkg/Paffetti Digger/"
+          mkdir -p "pkg/Paffetti Digger/Plugin a mano"
+          cp -R "$ART/VST3/Paffetti Digger.vst3" "$ART/AU/Paffetti Digger.component" "pkg/Paffetti Digger/Plugin a mano/"
+          (cd pkg && ditto -c -k --sequesterRsrc --keepParent "Paffetti Digger" "../Paffetti_Digger_mac.zip")
+          ls -la *.zip
+
+      - name: Pubblica sul ramo builds
+        if: always()
+        run: |
+          mkdir -p out
+          cp log-*.txt out/ 2>/dev/null || true
+          if [ -f Paffetti_Digger_mac.zip ]; then cp Paffetti_Digger_mac.zip out/; else echo "zip non creato" > out/ERRORE.txt; fi
+          {
+            echo "commit ${{ github.sha }}"
+            echo "configura=${{ steps.cfg.outcome }} compila=${{ steps.build.outcome }} firma=${{ steps.sign.outcome }}"
+            echo "auval=${{ steps.auval.outcome }} pluginval=${{ steps.pluginval.outcome }} zip=${{ steps.zip.outcome }}"
+          } > out/esito.txt
+          cd out
+          git init -q -b builds
+          git config user.name "build-bot"; git config user.email "build-bot@users.noreply.github.com"
+          git add -A && git commit -q -m "Build ${{ github.sha }}"
+          for t in 1 2 3; do
+            git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" HEAD:builds && break
+            sleep 10
+          done

@@ -1,0 +1,7 @@
+build/
+build-*/
+JUCE/
+deps/
+*.pyc
+__pycache__/
+.DS_Store

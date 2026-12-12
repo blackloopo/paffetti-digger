@@ -1,0 +1,19 @@
+PAFFETTI DIGGER - Black Loops
+==============================
+
+INSTALLARE
+Doppio clic su "Paffetti Digger Installer.pkg" (mette VST3 e AU nelle cartelle giuste).
+Se macOS lo blocca: tasto destro sul pkg > Apri.
+In alternativa, la cartella "Plugin a mano" contiene i due plugin da copiare tu.
+
+IN LIVE
+Rescan dei plugin, poi lo trovi tra gli strumenti: "Paffetti Digger" (Black Loops).
+Al primo avvio cerca da solo la cartella "Paffetti Digger Motore" sui dischi collegati
+(T7 Shield compreso). Se non la trova: pulsante impostazioni in alto a destra > Choose the engine folder.
+
+SUONARE
+Pad 1-8 = note MIDI C1 ... G1, oppure clic sui pad.
+LOOP / TRIG, GATE, PITCH, TAPE, RECORD'S TEMPO, mute e solo degli stem.
+PICK acceso: clic sulla forma d'onda grande per spostare l'inizio del pad scelto.
+WAV e MIDI: trascinali in una traccia di Live.
+Sequencer in basso: SEQ ON, scegli il pad, accendi i passi, SWING, 1 o 2 battute.

@@ -1,0 +1,258 @@
+#include "Crate.h"
+
+static constexpr int kReadyTarget = 3;      // quanti dischi tenere pronti
+
+// la cartella del motore, se non è stata ancora scelta: si guarda sui dischi collegati
+static juce::File findEngineFolder()
+{
+    juce::Array<juce::File> places;
+   #if JUCE_MAC
+    for (auto& v : juce::File ("/Volumes").findChildFiles (juce::File::findDirectories, false)) places.add (v);
+   #endif
+    places.add (juce::File::getSpecialLocation (juce::File::userHomeDirectory));
+    places.add (juce::File::getSpecialLocation (juce::File::userMusicDirectory));
+    for (auto& p : places)
+    {
+        auto e = p.getChildFile ("Paffetti Digger Motore");
+        if (e.getChildFile ("motore.py").existsAsFile()) return e;
+    }
+    return {};
+}
+
+Crate::Crate() : juce::Thread ("Paffetti Digger crate"), alive (std::make_shared<std::atomic<bool>> (true))
+{
+    loadState();
+    if (! engineLooksValid())
+        if (auto found = findEngineFolder(); found != juce::File()) { const juce::ScopedLock sl (lock); engine = found; }
+    rescan();
+    startThread (juce::Thread::Priority::low);
+}
+
+Crate::~Crate()
+{
+    alive->store (false);
+    signalThreadShouldExit();
+    notify();
+    stopThread (4000);
+}
+
+juce::File Crate::stateFile() const
+{
+    return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+#if JUCE_MAC
+             .getChildFile ("Application Support")
+#endif
+             .getChildFile ("Black Loops").getChildFile ("Paffetti Digger").getChildFile ("state.json");
+}
+
+void Crate::loadState()
+{
+    auto v = juce::JSON::parse (stateFile());
+    const juce::ScopedLock sl (lock);
+    if (v.isObject())
+    {
+        engine = juce::File (v.getProperty ("engine", "").toString());
+        if (auto* a = v.getProperty ("seen", juce::var()).getArray()) for (auto& s : *a) seen.add (s.toString());
+        if (auto* a = v.getProperty ("kept", juce::var()).getArray()) for (auto& s : *a) kept.add (s.toString());
+        autoDig.store ((bool) v.getProperty ("autoDig", true));
+    }
+}
+
+void Crate::saveState() const
+{
+    juce::DynamicObject::Ptr o = new juce::DynamicObject();
+    {
+        const juce::ScopedLock sl (lock);
+        o->setProperty ("engine", engine.getFullPathName());
+        juce::Array<juce::var> s, k;
+        for (auto& x : seen) s.add (x);
+        for (auto& x : kept) k.add (x);
+        o->setProperty ("seen", s);
+        o->setProperty ("kept", k);
+        o->setProperty ("autoDig", autoDig.load());
+    }
+    auto f = stateFile();
+    f.getParentDirectory().createDirectory();
+    f.replaceWithText (juce::JSON::toString (juce::var (o.get())));
+}
+
+void Crate::notifyChange()
+{
+    auto flag = alive;
+    juce::MessageManager::callAsync ([this, flag] { if (flag->load() && onChange) onChange(); });
+}
+
+void Crate::setEngineFolder (const juce::File& f)
+{
+    { const juce::ScopedLock sl (lock); engine = f; }
+    saveState();
+    rescan();
+}
+
+juce::File Crate::getEngineFolder() const   { const juce::ScopedLock sl (lock); return engine; }
+juce::File Crate::renderFolder() const      { return getEngineFolder().getChildFile ("render"); }
+
+bool Crate::engineLooksValid() const
+{
+    auto e = getEngineFolder();
+    return e.isDirectory() && e.getChildFile ("motore.py").existsAsFile()
+        && e.getChildFile ("venv").getChildFile ("bin").getChildFile ("python").exists();
+}
+
+void Crate::rescan()
+{
+    juce::Array<juce::File> found;
+    auto r = renderFolder();
+    if (r.isDirectory())
+        for (auto& d : r.findChildFiles (juce::File::findDirectories, false))
+            if (d.getChildFile ("info.json").existsAsFile()) found.add (d);
+    std::sort (found.begin(), found.end(), [] (const juce::File& a, const juce::File& b)
+    {
+        return a.getChildFile ("info.json").getLastModificationTime() < b.getChildFile ("info.json").getLastModificationTime();
+    });
+    { const juce::ScopedLock sl (lock); records = found; }
+    notifyChange();
+}
+
+int Crate::numRecords() const   { const juce::ScopedLock sl (lock); return records.size(); }
+int Crate::numKept() const      { const juce::ScopedLock sl (lock); return kept.size(); }
+
+int Crate::numReady() const
+{
+    const juce::ScopedLock sl (lock);
+    int n = 0;
+    for (auto& r : records) if (! seen.contains (r.getFileName())) ++n;
+    return n;
+}
+
+juce::File Crate::takeNext()
+{
+    juce::File out;
+    {
+        const juce::ScopedLock sl (lock);
+        for (auto& r : records)
+            if (! seen.contains (r.getFileName())) { out = r; seen.add (r.getFileName()); break; }
+    }
+    if (out != juce::File()) { saveState(); notify(); notifyChange(); }
+    return out;
+}
+
+juce::File Crate::randomAny (const juce::File& notThis)
+{
+    const juce::ScopedLock sl (lock);
+    if (records.isEmpty()) return {};
+    juce::Random rnd;
+    for (int tries = 0; tries < 12; ++tries)
+    {
+        auto f = records[rnd.nextInt (records.size())];
+        if (f != notThis || records.size() == 1) return f;
+    }
+    return records.getFirst();
+}
+
+void Crate::markSeen (const juce::File& f)
+{
+    bool changed = false;
+    { const juce::ScopedLock sl (lock); if (! seen.contains (f.getFileName())) { seen.add (f.getFileName()); changed = true; } }
+    if (changed) { saveState(); notify(); notifyChange(); }
+}
+
+void Crate::clearSeen()
+{
+    { const juce::ScopedLock sl (lock); seen.clear(); }
+    saveState(); notify(); notifyChange();
+}
+
+bool Crate::isKept (const juce::File& f) const   { const juce::ScopedLock sl (lock); return kept.contains (f.getFileName()); }
+
+void Crate::setKept (const juce::File& f, bool k)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        if (k) kept.addIfNotAlreadyThere (f.getFileName()); else kept.removeString (f.getFileName());
+    }
+    saveState();
+    notifyChange();
+}
+
+juce::Array<juce::File> Crate::keptRecords() const
+{
+    const juce::ScopedLock sl (lock);
+    juce::Array<juce::File> out;
+    for (auto& r : records) if (kept.contains (r.getFileName())) out.add (r);
+    return out;
+}
+
+void Crate::setAutoDig (bool b)                 { autoDig.store (b); saveState(); notify(); }
+void Crate::setFilters (const DigFilters& f)    { const juce::ScopedLock sl (lock); filters = f; }
+juce::String Crate::lastMessage() const         { const juce::ScopedLock sl (lock); return message; }
+
+double Crate::digProgress() const
+{
+    if (! digging.load()) return 0.0;
+    const double el = (juce::Time::getMillisecondCounterHiRes() - digStartMs.load()) / 1000.0;
+    return juce::jlimit (0.0, 0.97, el / juce::jmax (30.0, expectedSec.load()));
+}
+
+void Crate::run()
+{
+    while (! threadShouldExit())
+    {
+        wait (2500);
+        if (threadShouldExit()) break;
+        if (! autoDig.load() || ! engineLooksValid() || numReady() >= kReadyTarget) continue;
+
+        // ---- un disco alla volta: lancia il motore e aspetta che finisca
+        auto e = getEngineFolder();
+        DigFilters f;
+        { const juce::ScopedLock sl (lock); f = filters; }
+        juce::StringArray cmd;
+        cmd.add (e.getChildFile ("venv").getChildFile ("bin").getChildFile ("python").getFullPathName());
+        cmd.add (e.getChildFile ("motore.py").getFullPathName());
+        cmd.add ("--random");
+        cmd.add ("--out"); cmd.add (e.getFullPathName());
+        if (f.useBpm && f.bpm > 40.0)
+        {
+            cmd.add ("--bpm");
+            cmd.add (juce::String (f.bpm - f.bpmRange, 1));
+            cmd.add (juce::String (f.bpm + f.bpmRange, 1));
+        }
+        if (f.camelot.isNotEmpty()) { cmd.add ("--camelot"); cmd.add (f.camelot); }
+        if (f.source.isNotEmpty())  { cmd.add ("--contiene"); cmd.add (f.source); }
+        if (f.era.isNotEmpty())     { cmd.add ("--anno"); cmd.add (f.era); }
+
+        juce::ChildProcess proc;
+        if (! proc.start (cmd, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr))
+        {
+            { const juce::ScopedLock sl (lock); message = "engine did not start"; }
+            notifyChange();
+            wait (15000);
+            continue;
+        }
+        digging.store (true);
+        digStartMs.store (juce::Time::getMillisecondCounterHiRes());
+        { const juce::ScopedLock sl (lock); message = "digging"; }
+        notifyChange();
+
+        juce::String output;
+        while (proc.isRunning() && ! threadShouldExit())
+        {
+            char buf[512];
+            const int n = proc.readProcessOutput (buf, sizeof (buf) - 1);
+            if (n > 0) { buf[n] = 0; output += juce::String::fromUTF8 (buf, n); }
+            else wait (300);
+        }
+        if (threadShouldExit()) { proc.kill(); break; }
+        output += proc.readAllProcessOutput();
+        const auto code = proc.getExitCode();
+        const double took = (juce::Time::getMillisecondCounterHiRes() - digStartMs.load()) / 1000.0;
+        digging.store (false);
+        if (code == 0 && took > 20.0) expectedSec.store (0.5 * expectedSec.load() + 0.5 * took);
+        {
+            const juce::ScopedLock sl (lock);
+            message = code == 0 ? juce::String() : ("engine error: " + output.trim().fromLastOccurrenceOf ("\n", false, false).substring (0, 80));
+        }
+        rescan();
+        if (code != 0) wait (20000);      // se il motore dà errore non si insiste a raffica
+    }
+}
