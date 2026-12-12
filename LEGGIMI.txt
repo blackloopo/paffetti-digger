@@ -16,6 +16,9 @@ Questa versione aggiorna da sola motore.py nella cartella del motore (la vecchia
 Il motore nuovo calcola il tempo preciso e la griglia dentro ogni disco e sceglie i loop per ogni stem.
 I dischi preparati con il motore vecchio funzionano ancora, ma la griglia è meno precisa:
 li puoi sistemare con START, oppure cancellarli dalla cartella render del motore.
+Il catalogo dello scanner non serve più: se manca, il motore pesca direttamente da PROMOS! e HYPE
+sui dischi collegati e misura da solo BPM e tonalità (la prima volta fa l'elenco dei brani, 1-2 minuti).
+Per usare altre cartelle: scrivile, una per riga, in un file sorgenti.txt nella cartella del motore.
 READY = dischi già preparati e non ancora ascoltati. Il motore ne tiene pronti 3 (circa 3 minuti l'uno).
 Clic sul riquadro READY: spiegazione e, se c'è, il testo dell'ultimo errore del motore.
 

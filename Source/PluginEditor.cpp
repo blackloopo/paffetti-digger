@@ -723,11 +723,11 @@ void DiggerPanel::paintNav (juce::Graphics& g)
     const int ready = crate.numReady();
     for (int i = 0; i < 3; ++i)
     {
-        R sq (754 + i * 17, 771 + dy, 12, 12);
+        R sq (754 + i * 13, 772 + dy, 9, 9);
         if (i < ready) { g.setColour (pal::green); g.fillRect (sq); }
         else { g.setColour (pal::green.withAlpha (0.55f)); g.drawRect (sq, 2); }
     }
-    vtText (g, juce::String (ready) + " NEW READY", { 810, 765 + dy, 90, 24 }, 22.0f, pal::yellow);
+    vtText (g, juce::String (ready) + " NEW READY", { 796, 765 + dy, 92, 24 }, 20.0f, pal::yellow);
     juce::String right; float prog = 0.0f;
     if (! crate.engineLooksValid())     right = "NO ENGINE";
     else if (crate.isDigging())         { prog = (float) crate.digProgress(); right = "NEXT " + juce::String (juce::roundToInt (prog * 100.0f)) + "%"; }
@@ -735,7 +735,7 @@ void DiggerPanel::paintNav (juce::Graphics& g)
     else if (crate.lastMessage().isNotEmpty()) right = "ENGINE ERROR";
     if (right == "ENGINE ERROR") pixelText (g, "CLICK FOR DETAILS", { 754, 807 + dy, 216, 10 }, 5.0f, pal::red);
     else                                right = ready >= 3 ? "CRATE FULL" : "STARTING";
-    pixelText (g, right, { 896, 771 + dy, 76, 12 }, 6.0f, right == "ENGINE ERROR" || right == "NO ENGINE" ? pal::red : pal::tan, J::centredRight);
+    pixelText (g, right, { 892, 771 + dy, 80, 12 }, 5.0f, right == "ENGINE ERROR" || right == "NO ENGINE" ? pal::red : pal::tan, J::centredRight);
     R bar (754, 795 + dy, 216, 10);
     g.setColour (pal::edge); g.fillRect (bar);
     g.setColour (pal::rim.brighter (0.2f)); g.drawRect (bar, 1);

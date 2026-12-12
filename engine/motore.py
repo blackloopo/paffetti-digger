@@ -11,13 +11,17 @@ Scrive tutto in <out>/render/<nome disco>/ : vocals.wav drums.wav bass.wav other
 Questo file lo aggiorna da solo il plugin quando ne porta una versione nuova
 (la vecchia resta accanto come motore_vecchio.py).
 
+Dalla versione 3 il catalogo dello scanner non è più necessario: se manca, il motore pesca
+direttamente dalle cartelle della musica (PROMOS! e HYPE sui dischi collegati, oppure quelle
+scritte una per riga in sorgenti.txt accanto al motore) e misura da solo BPM e tonalità.
+
 Uso (lo lancia il plugin, ma gira anche da solo):
   python motore.py --random
   python motore.py --random --bpm 118 130 --camelot 8A --contiene "PROMOS!" --anno 2021
   python motore.py --file "/percorso/disco.wav"
   python motore.py --autotest
 """
-PD_MOTORE_VERSIONE = 2
+PD_MOTORE_VERSIONE = 3
 
 import os, sys, json, time, random, argparse, sqlite3, tempfile, shutil, subprocess, warnings
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMBA_NUM_THREADS"):
@@ -90,6 +94,140 @@ def pesca_disco(catalogo, out_base, bpm_min=None, bpm_max=None, camelot=None, co
         return {"percorso": percorso, "nome": r[1], "bpm": r[2], "camelot": r[3],
                 "beats": json.loads(r[4]) if r[4] else [], "durata": r[5]}
     return None
+
+
+# =========================================================================== senza catalogo
+ESTENSIONI = (".wav", ".aif", ".aiff", ".mp3", ".flac", ".m4a", ".ogg")
+NOMI_CARTELLE = ("PROMOS!", "HYPE")
+
+
+def cartelle_musica():
+    """Le cartelle da cui pescare: quelle in sorgenti.txt, altrimenti PROMOS! e HYPE sui dischi collegati."""
+    out = []
+    f = os.path.join(QUI, "sorgenti.txt")
+    if os.path.exists(f):
+        with open(f, encoding="utf-8") as fp:
+            out = [r.strip().strip('"') for r in fp if r.strip() and os.path.isdir(r.strip().strip('"'))]
+    if out:
+        return out
+    radici = [os.path.join("/Volumes", v) for v in (os.listdir("/Volumes") if os.path.isdir("/Volumes") else [])]
+    # la cartella utente non si guarda: da dentro Live macOS chiederebbe permessi per Scrivania e Documenti
+    for r in radici:
+        try:
+            livello1 = [os.path.join(r, x) for x in os.listdir(r)]
+        except OSError:
+            continue
+        for d in livello1:
+            if not os.path.isdir(d): continue
+            if os.path.basename(d) in NOMI_CARTELLE:
+                out.append(d); continue
+            try:
+                for x in os.listdir(d):
+                    if x in NOMI_CARTELLE and os.path.isdir(os.path.join(d, x)):
+                        out.append(os.path.join(d, x))
+            except OSError:
+                pass
+    return out
+
+
+def elenco_brani(cartelle):
+    """Tutti i file audio delle cartelle, con l'anno del file. Tenuto in elenco_brani.json per un giorno."""
+    cache = os.path.join(QUI, "elenco_brani.json")
+    try:
+        with open(cache) as fp:
+            c = json.load(fp)
+        if c.get("cartelle") == cartelle and time.time() - c.get("quando", 0) < 86400 and c.get("brani"):
+            return c["brani"]
+    except Exception:
+        pass
+    brani = []
+    for base in cartelle:
+        for radice, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for f in files:
+                if f.startswith(".") or not f.lower().endswith(ESTENSIONI):
+                    continue
+                pp = os.path.join(radice, f)
+                try:
+                    st = os.stat(pp)
+                except OSError:
+                    continue
+                if st.st_size < 500000:
+                    continue                    # troppo piccolo per essere un brano
+                brani.append([pp, time.localtime(st.st_mtime).tm_year])
+    try:
+        with open(cache, "w") as fp:
+            json.dump({"cartelle": cartelle, "quando": time.time(), "brani": brani}, fp)
+    except OSError:
+        pass
+    return brani
+
+
+_PROFILO_MAG = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+_PROFILO_MIN = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
+_CAMELOT_MAG = {0: "8B", 7: "9B", 2: "10B", 9: "11B", 4: "12B", 11: "1B", 6: "2B", 1: "3B", 8: "4B", 3: "5B", 10: "6B", 5: "7B"}
+_CAMELOT_MIN = {9: "8A", 4: "9A", 11: "10A", 6: "11A", 1: "12A", 8: "1A", 3: "2A", 10: "3A", 5: "4A", 0: "5A", 7: "6A", 2: "7A"}
+
+
+def tonalita(y, sr):
+    """Tonalità (Krumhansl) in notazione Camelot."""
+    import numpy as np, librosa
+    c = librosa.feature.chroma_cqt(y=y, sr=sr).mean(axis=1)
+    best = (-2, None)
+    for k in range(12):
+        for prof, tab in ((_PROFILO_MAG, _CAMELOT_MAG), (_PROFILO_MIN, _CAMELOT_MIN)):
+            r = np.corrcoef(c, np.roll(prof, k))[0, 1]
+            if r > best[0]:
+                best = (r, tab[k])
+    return best[1]
+
+
+def tempo_rapido(y, sr):
+    import numpy as np, librosa
+    env = librosa.onset.onset_strength(y=y, sr=sr)
+    return normalizza_tempo(float(np.atleast_1d(librosa.feature.tempo(onset_envelope=env, sr=sr, start_bpm=122.0))[0]))
+
+
+def pesca_da_cartelle(out_base, bpm_min=None, bpm_max=None, camelot=None, contiene=None, anno=None, tentativi=40):
+    import librosa
+    cartelle = cartelle_musica()
+    if not cartelle:
+        raise Errore("no catalog and no music folders found (PROMOS! / HYPE): is the music disk connected?")
+    brani = elenco_brani(cartelle)
+    if contiene:
+        brani = [b for b in brani if all(c.lower() in b[0].lower() for c in contiene)]
+    if anno:
+        brani = [b for b in brani if str(b[1]) == str(anno)]
+    if not brani:
+        raise Errore("no track in the music folders matches the filters")
+    fatti = set(os.listdir(os.path.join(out_base, "render"))) if os.path.isdir(os.path.join(out_base, "render")) else set()
+    random.shuffle(brani)
+    for percorso, _ in brani[:tentativi]:
+        nome = os.path.splitext(os.path.basename(percorso))[0]
+        if nome_cartella(nome) in fatti or not os.path.exists(percorso):
+            continue
+        try:
+            dur = librosa.get_duration(path=percorso)
+        except Exception:
+            continue
+        if dur < 60:
+            continue
+        inizio = random.uniform(0.22, 0.58) * (dur - FINESTRA_SEC)
+        try:
+            y, sr = librosa.load(percorso, sr=22050, mono=True, offset=inizio, duration=FINESTRA_SEC)
+        except Exception:
+            continue
+        if len(y) < sr * 20:
+            continue
+        bpm = tempo_rapido(y, sr)
+        if bpm_min is not None and bpm_max is not None and not (bpm_min <= bpm <= bpm_max):
+            continue
+        cam = tonalita(y, sr)
+        if camelot and cam != camelot:
+            continue
+        return {"percorso": percorso, "nome": nome, "bpm": round(bpm, 2), "camelot": cam,
+                "beats": [], "durata": dur, "inizio": inizio}
+    raise Errore("no record matched the filters in %d tries: try wider filters" % tentativi)
 
 
 def info_da_file(percorso):
@@ -265,7 +403,9 @@ def rendi(disco, out_base, verbose=True):
     import numpy as np, soundfile as sf, librosa
     t0 = time.time()
     dur = float(disco.get("durata") or 0) or librosa.get_duration(path=disco["percorso"])
-    if dur < FINESTRA_SEC + 2:
+    if disco.get("inizio") is not None:
+        inizio = float(disco["inizio"])
+    elif dur < FINESTRA_SEC + 2:
         inizio = 0.0
     else:
         inizio = random.uniform(0.22, 0.58) * (dur - FINESTRA_SEC)
@@ -319,9 +459,9 @@ def autotest(out_base):
     import torch, demucs
     print(f"numpy {numpy.__version__}, torch {torch.__version__}, librosa {librosa.__version__}")
     cat = trova_catalogo()
-    print("catalogo:", cat)
-    if not cat: return 1
-    d = pesca_disco(cat, out_base)
+    print("catalogo:", cat or "none (picking from the music folders)")
+    print("cartelle:", cartelle_musica())
+    d = pesca_disco(cat, out_base) if cat else pesca_da_cartelle(out_base)
     if not d:
         print("nessun disco trovato (il disco esterno è collegato?)"); return 1
     print("disco:", d["nome"])
@@ -349,12 +489,11 @@ def main():
             disco = info_da_file(args.file)
         else:
             cat = trova_catalogo(args.catalogo)
-            if not cat:
-                raise Errore("catalog not found: check catalogo_path.txt in the engine folder")
             bpm = args.bpm or (None, None)
-            disco = pesca_disco(cat, args.out, bpm[0], bpm[1], args.camelot, args.contiene, args.anno)
+            disco = pesca_disco(cat, args.out, bpm[0], bpm[1], args.camelot, args.contiene, args.anno) if cat else None
             if not disco:
-                raise Errore("no record matches the filters (or the music disk is not connected)")
+                # niente catalogo (o nessun risultato): si pesca direttamente dalle cartelle della musica
+                disco = pesca_da_cartelle(args.out, bpm[0], bpm[1], args.camelot, args.contiene, args.anno)
         print(f"Record: {disco['nome']}", flush=True)
         rendi(disco, args.out)
     except Errore as e:
