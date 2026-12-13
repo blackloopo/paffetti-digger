@@ -28,6 +28,18 @@ a tempo; gli stem separati arrivano dopo, in sottofondo, e si aggiungono da soli
 La separazione ora usa tutti i core e, se va, la scheda grafica del Mac.
 Impostazioni > FAST stems: circa 4 volte più veloce, un po' meno pulito.
 
+NOVITÀ 0.5
+SYNC (accanto a LOOP, acceso di base): con Live in play ogni loop sta sulla griglia del progetto,
+  anche quelli in HOLD da un altro disco, a qualunque punto lo fai partire.
+S e M su ogni pad: SOLO e MUTE del singolo pad.
+FX (sotto il numero del pad, nella riga del pad): la finestrina degli effetti del pad scelto,
+  solo per quel pad, niente sul master:
+  EQ LOW / MID / HIGH (-24 .. +12 dB), FILTER (CUTOFF: sinistra passa basso, destra passa alto; RES),
+  PHASER o FLANGER sullo stesso potenziometro, TAPE DELAY (quantità, FDBK, tempo 1/16 1/8 1/8. 1/4),
+  BEAT REPEAT (1/4 1/8 1/16 1/32, agganciato alla griglia di Live).
+  Potenziometri: trascina su e giù; doppio clic = valore iniziale.
+  I WAV trascinati restano senza effetti.
+
 SUONARE
 Pad 1-8 = note MIDI C1 ... G1, oppure clic sui pad.
 LOOP / TRIG, GATE, PITCH, TAPE, RECORD'S TEMPO, mute e solo degli stem.

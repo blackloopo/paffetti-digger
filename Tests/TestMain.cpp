@@ -404,6 +404,106 @@ int main (int argc, char** argv)
         waitReady (*proc);
     }
 
+    // ---- SYNC: Live in play da 0.6 battiti, il loop di batteria parte agganciato: colpi sui battiti interi
+    {
+        setP (*proc, "seqOn", 0.0f);               // il sequencer (acceso nelle prove prima) qui non deve suonare
+        ph.playing = true; ph.ppq = 0.6;
+        juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36 + 5, (juce::uint8) 100), 0);
+        auto a = run (*proc, ph, sr, 1.5, &on);
+        auto os = onsets (a, sr);
+        std::cout << "  SYNC, colpi a: "; for (auto t : os) std::cout << juce::String (t, 3) << " "; std::cout << "\n";
+        const double first = (1.0 - 0.6) * 60.0 / 124.0;
+        check (os.size() >= 2 && std::abs (os[0] - first) < 0.004 && std::abs (os[1] - os[0] - 60.0 / 124.0) < 0.004,
+               "SYNC: il loop sta sulla griglia di Live (primo colpo sul battito 2, non subito)");
+        juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36 + 5), 0);
+        run (*proc, ph, sr, 0.1, &off);
+        ph.playing = false; run (*proc, ph, sr, 0.1);
+    }
+
+    // ---- SOLO e MUTE dei pad
+    auto playRms = [&] (int pad, double secs)
+    {
+        juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36 + pad, (juce::uint8) 100), 0);
+        auto a = run (*proc, ph, sr, secs, &on);
+        juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36 + pad), 0);
+        run (*proc, ph, sr, 0.05, &off);
+        run (*proc, ph, sr, 0.3);
+        return rms (a, (int) (0.1 * sr), (int) a.size());
+    };
+    {
+        const float drumsAlone = playRms (5, 0.8);
+        proc->padSolo[1].store (true);
+        const float soloOther = playRms (5, 0.8);
+        proc->padSolo[1].store (false);
+        proc->padMute[5].store (true);
+        const float muted = playRms (5, 0.8);
+        proc->padMute[5].store (false);
+        check (drumsAlone > 0.02f && soloOther < 0.001f && muted < 0.001f, "SOLO su un altro pad e MUTE: il pad della batteria tace");
+    }
+
+    // ---- FX per pad: il filtro sul pad 2 (voce) non tocca il pad 6 (batteria)
+    {
+        const float voxDry = playRms (1, 0.8), drumsDry = playRms (5, 0.8);
+        proc->setPadFx (1, DiggerProcessor::fxCut, -0.95f);
+        const float voxLow = playRms (1, 0.8), drumsSame = playRms (5, 0.8);
+        proc->setPadFx (1, DiggerProcessor::fxCut, 0.0f);
+        std::cout << "  voce " << voxDry << " -> filtrata " << voxLow << ", batteria " << drumsDry << " -> " << drumsSame << "\n";
+        check (voxLow < voxDry * 0.2f && std::abs (drumsSame - drumsDry) < drumsDry * 0.02f, "FILTER: abbassa solo il pad su cui è messo");
+
+        // EQ: LOW a -24 dB sul basso (pad 8), MID e HIGH lasciati stare
+        const float bassDry = playRms (7, 0.8);
+        proc->setPadFx (7, DiggerProcessor::fxLow, -24.0f);
+        const float bassCut = playRms (7, 0.8);
+        proc->setPadFx (7, DiggerProcessor::fxLow, 0.0f);
+        proc->setPadFx (1, DiggerProcessor::fxMid, 6.0f);
+        const float voxMid = playRms (1, 0.8);
+        proc->setPadFx (1, DiggerProcessor::fxMid, 0.0f);
+        std::cout << "  EQ: basso " << bassDry << " -> LOW -24: " << bassCut << ";  voce " << voxDry << " -> MID +6: " << voxMid << "\n";
+        check (bassCut < bassDry * 0.25f && voxMid > voxDry * 1.2f, "EQ 3 BANDE: il LOW toglie il basso, il MID alza la voce");
+
+        proc->setPadFx (1, DiggerProcessor::fxMod, 1.0f);
+        const float ph1 = playRms (1, 0.8);
+        proc->setPadFx (1, DiggerProcessor::fxModType, 1.0f);
+        const float fl1 = playRms (1, 0.8);
+        proc->setPadFx (1, DiggerProcessor::fxMod, 0.0f); proc->setPadFx (1, DiggerProcessor::fxModType, 0.0f);
+        check (std::isfinite (ph1) && std::isfinite (fl1) && ph1 > 0.01f && fl1 > 0.01f, "PHASER e FLANGER suonano (niente silenzi o errori)");
+    }
+    {
+        // TAPE DELAY sul pad della voce: dopo aver lasciato il tasto restano le ripetizioni
+        auto tailAfter = [&] ()
+        {
+            juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36 + 1, (juce::uint8) 100), 0);
+            auto a = run (*proc, ph, sr, 1.2, &on, { { 0.2, juce::MidiMessage::noteOff (1, 36 + 1) } });
+            run (*proc, ph, sr, 2.5);
+            return rms (a, (int) (0.45 * sr), (int) (0.75 * sr));
+        };
+        const float dry = tailAfter();
+        proc->setPadFx (1, DiggerProcessor::fxDelay, 0.7f);
+        const float wet = tailAfter();
+        proc->setPadFx (1, DiggerProcessor::fxDelay, 0.0f);
+        run (*proc, ph, sr, 3.0);
+        std::cout << "  dopo il rilascio: senza delay " << dry << ", con delay " << wet << "\n";
+        check (dry < 0.001f && wet > 0.02f, "TAPE DELAY: dopo il rilascio restano le ripetizioni del pad");
+    }
+    {
+        // BEAT REPEAT 1/8 sul loop di batteria, Live in play: un colpo ogni mezzo battito
+        proc->setPadFx (5, DiggerProcessor::fxRepeat, 1.0f);
+        proc->setPadFx (5, DiggerProcessor::fxGrid, 1.0f);
+        ph.playing = true; ph.ppq = 0.0;
+        juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36 + 5, (juce::uint8) 100), 0);
+        auto a = run (*proc, ph, sr, 1.6, &on);
+        auto os = onsets (a, sr, 0.12f);
+        std::vector<double> gaps; for (size_t i = 1; i < os.size(); ++i) gaps.push_back (os[i] - os[i - 1]);
+        std::cout << "  BEAT REPEAT, colpi a: "; for (auto t : os) std::cout << juce::String (t, 3) << " "; std::cout << "\n";
+        bool ok = gaps.size() >= 4;
+        for (auto gp : gaps) ok = ok && std::abs (gp - 30.0 / 124.0) < 0.01;
+        check (ok, "BEAT REPEAT 1/8: il colpo si ripete ogni mezzo battito");
+        juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36 + 5), 0);
+        proc->setPadFx (5, DiggerProcessor::fxRepeat, 0.0f);
+        run (*proc, ph, sr, 0.2, &off);
+        ph.playing = false; run (*proc, ph, sr, 0.5);
+    }
+
     // ---- ATTACK lento e VOLUME
     {
         proc->setPadEnv (1, DiggerProcessor::envAttack, 500.0f);
@@ -551,6 +651,14 @@ int main (int argc, char** argv)
             proc->nudgePad (0, 0.012);
             waitReady (*proc);
             snapshot (*ed, outDir.getChildFile ("ui_hold.png"));
+            proc->padSolo[1].store (true); proc->padMute[3].store (true);
+            proc->setPadFx (5, DiggerProcessor::fxCut, -0.4f); proc->setPadFx (5, DiggerProcessor::fxMod, 0.6f);
+            proc->setPadFx (5, DiggerProcessor::fxModType, 1.0f); proc->setPadFx (5, DiggerProcessor::fxDelay, 0.35f);
+            proc->setPadFx (5, DiggerProcessor::fxRepeat, 1.0f);
+            if (auto* de = dynamic_cast<DiggerEditor*> (ed.get())) de->getPanel().fxOpen = true;
+            snapshot (*ed, outDir.getChildFile ("ui_fx.png"));
+            proc->padSolo[1].store (false); proc->padMute[3].store (false);
+            proc->setPadFx (5, DiggerProcessor::fxRepeat, 0.0f);
         }
     }
 

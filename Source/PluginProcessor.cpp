@@ -19,6 +19,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout DiggerProcessor::createLayou
     l.add (std::make_unique<juce::AudioParameterFloat> (id ("swing"), "Swing", juce::NormalisableRange<float> (50.0f, 75.0f, 1.0f), 50.0f));
     l.add (std::make_unique<juce::AudioParameterFloat> (id ("trim"), "Tempo trim", juce::NormalisableRange<float> (-8.0f, 8.0f, 1.0f), 0.0f));
     l.add (std::make_unique<juce::AudioParameterChoice> (id ("seqBars"), "Sequencer length", juce::StringArray { "1 BAR", "2 BARS" }, 0));
+    l.add (std::make_unique<juce::AudioParameterBool> (id ("sync"), "Sync loops to Live", true));
     for (int s = 0; s < stem::count; ++s)
     {
         l.add (std::make_unique<juce::AudioParameterBool> (id (kMuteIds[s]), juce::String ("Mute ") + stem::label (s), false));
@@ -38,6 +39,7 @@ DiggerProcessor::DiggerProcessor()
     pRecTempo = apvts.getRawParameterValue ("recTempo"); pSeqOn = apvts.getRawParameterValue ("seqOn");
     pSwing = apvts.getRawParameterValue ("swing");       pTrim = apvts.getRawParameterValue ("trim");
     pSeqBars = apvts.getRawParameterValue ("seqBars");
+    pSync = apvts.getRawParameterValue ("sync");
     for (int s = 0; s < stem::count; ++s)
     {
         pMute[s] = apvts.getRawParameterValue (kMuteIds[s]);
@@ -48,6 +50,9 @@ DiggerProcessor::DiggerProcessor()
     for (auto& p : patterns) p.store (0);
     for (auto& s : padSlices) s.store (0);
     for (auto& s : selSlice) s.store (0);
+    for (auto& s : padSolo) s.store (false);
+    for (auto& pf : padFx) for (int k = 0; k < fxCount; ++k) pf[(size_t) k].store (fxDefault (k));
+    for (auto& s : padMute) s.store (false);
     for (auto& pp : sliceParam) for (auto& sl : pp) for (auto& k : sl) k.store (0.0f);
     for (auto& pp : stepSlice) for (auto& st : pp) st.store (-1);
     for (auto& pe : padEnv) for (int k = 0; k < envCount; ++k) pe[(size_t) k].store (envDefault (k));
@@ -67,11 +72,19 @@ bool DiggerProcessor::isBusesLayoutSupported (const BusesLayout& l) const
     return l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
 }
 
-void DiggerProcessor::prepareToPlay (double sampleRate, int)
+void DiggerProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     if (std::abs (sr.load() - sampleRate) > 0.5) { sr.store (sampleRate); markDirty(); }
     for (auto& v : voices) v.active = false;
     toneState[0] = toneState[1] = 0.0f;
+    padBus.setSize (kNumPads * 2, juce::jmax (8192, samplesPerBlock * 2));
+    for (auto& f : fxChain) f.prepare (sampleRate);
+}
+
+bool DiggerProcessor::padHasFx (int pad) const
+{
+    return std::abs (getPadFx (pad, fxLow)) > 0.05f || std::abs (getPadFx (pad, fxMid)) > 0.05f || std::abs (getPadFx (pad, fxHigh)) > 0.05f
+        || std::abs (getPadFx (pad, fxCut)) > 0.01f || getPadFx (pad, fxMod) > 0.01f || getPadFx (pad, fxDelay) > 0.01f || getPadFx (pad, fxRepeat) > 0.5f;
 }
 
 void DiggerProcessor::parameterChanged (const juce::String&, float)   { markDirty(); }
@@ -432,6 +445,26 @@ void DiggerProcessor::startVoice (int pad, bool loop, bool heldNote, int slice)
         slot->pos = slot->reverse ? (double) b - 1.0 : (double) a;
     }
     else if (slice >= 0) slot->active = false;           // fetta che non esiste
+    else if (loop && syncNow && live != nullptr && live->pad[pad].length > 0)
+        slot->pos = syncedPos (pad, live->pad[pad].length, live->pad[pad].beats, evOffset);   // entra al punto giusto della battuta
+}
+
+bool DiggerProcessor::padIsAudible (int pad) const
+{
+    bool anySolo = false;
+    for (auto& s : padSolo) anySolo = anySolo || s.load();
+    return anySolo ? padSolo[(size_t) pad].load() : ! padMute[(size_t) pad].load();
+}
+
+// dove deve trovarsi un loop di "beats" battiti adesso, perché stia sulla griglia del progetto di Live
+// (un loop di 1 battuta riparte a ogni battuta, uno di 4 battute ogni 4, contando da inizio brano)
+double DiggerProcessor::syncedPos (int pad, int length, double beats, int offset) const
+{
+    juce::ignoreUnused (pad);
+    if (beats <= 0.0 || length <= 0) return 0.0;
+    double ph = std::fmod (blockPpq + offset * ppqPerSample, beats);
+    if (ph < 0.0) ph += beats;
+    return ph / beats * length;
 }
 
 bool DiggerProcessor::sliceBounds (const PadAudio& pa, int pad, int slice, int& a, int& b) const
@@ -505,16 +538,17 @@ void DiggerProcessor::renderSegment (juce::AudioBuffer<float>& buffer, int start
     for (int s = 0; s < stem::count; ++s)
         target[s] = anySolo ? (pSolo[s]->load() > 0.5f ? 1.0f : 0.0f) : (pMute[s]->load() > 0.5f ? 0.0f : 1.0f);
     target[stem::count] = 1.0f;
+    float padTarget[kNumPads] {};
 
-    auto* outL = buffer.getWritePointer (0, start);
-    auto* outR = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1, start) : nullptr;
+    juce::ignoreUnused (buffer);
+    if (padBus.getNumSamples() < start + num) return;
 
     for (int i = 0; i < num; ++i)
     {
         for (int s = 0; s <= stem::count; ++s)
             stemGain[s] += juce::jlimit (-gainSlew, gainSlew, target[s] - stemGain[s]);
+        juce::ignoreUnused (padTarget);
 
-        float l = 0.0f, r = 0.0f;
         for (auto& v : voices)
         {
             if (! v.active) continue;
@@ -553,11 +587,10 @@ void DiggerProcessor::renderSegment (juce::AudioBuffer<float>& buffer, int start
                 sr2 += g * (c1[idx] + frac * (c1[idx2] - c1[idx]));
             }
             const float gv = v.env * vol[vp] * v.gain * edge;
-            l += sl * gv; r += sr2 * gv;
+            padBus.getWritePointer (vp * 2)[start + i] += sl * gv;
+            padBus.getWritePointer (vp * 2 + 1)[start + i] += sr2 * gv;
             v.pos += v.reverse ? -v.rate : v.rate;
         }
-        outL[i] += l;
-        if (outR != nullptr) outR[i] += r;
     }
 }
 
@@ -578,6 +611,12 @@ void DiggerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         }
     if (std::abs (bpm - hostBpm.load()) > 0.005) { hostBpm.store (bpm); dirty.store (true); }   // niente notify() qui: siamo nel thread audio
     const bool wasPlaying = hostPlaying.exchange (playing);
+    if (padBus.getNumSamples() < n) padBus.setSize (kNumPads * 2, n * 2, false, false, true);   // raro: blocco più grande del previsto
+    padBus.clear (0, n);
+    syncNow = pSync->load() > 0.5f && playing && hasPpq && bpm > 1.0;
+    blockPpq = ppq;
+    ppqPerSample = bpm / (60.0 * sr.load());
+    evOffset = 0;
 
     // ---- nuovo audio dei pad, se il thread di render ne ha consegnato
     {
@@ -673,12 +712,26 @@ void DiggerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
 
     std::sort (evs, evs + ne, [] (const Ev& a, const Ev& b) { return a.offset < b.offset; });
 
+    // SYNC: se Live salta, riparte o va in loop, i loop si rimettono subito al punto giusto della griglia
+    if (syncNow && live != nullptr)
+        for (auto& v : voices)
+            if (v.active && v.loop && v.slice < 0 && ! v.releasing)
+            {
+                const auto& pa = live->pad[v.pad];
+                if (pa.length <= 0) continue;
+                const double want = syncedPos (v.pad, pa.length, pa.beats, 0);
+                double diff = std::abs (v.pos - want);
+                diff = juce::jmin (diff, pa.length - diff);
+                if (diff > 48.0) v.pos = want;
+            }
+
     const bool loopMode = pMode->load() < 0.5f, gate = pGate->load() > 0.5f;
     int cursor = 0;
     for (int e = 0; e < ne; ++e)
     {
         renderSegment (buffer, cursor, evs[e].offset - cursor);
         cursor = evs[e].offset;
+        evOffset = cursor;
         const int pad = evs[e].pad;
         switch (evs[e].type)
         {
@@ -699,6 +752,35 @@ void DiggerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         }
     }
     renderSegment (buffer, cursor, n - cursor);
+
+    // ---- effetti di ogni pad, poi SOLO / MUTE del pad, poi tutti insieme
+    {
+        const float slew = 1.0f / (0.01f * (float) sr.load());
+        auto* outL = buffer.getWritePointer (0);
+        auto* outR = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : nullptr;
+        for (int p = 0; p < kNumPads; ++p)
+        {
+            PadFxParams fp;
+            fp.cut = getPadFx (p, fxCut);  fp.res = getPadFx (p, fxRes);
+            fp.modType = (int) getPadFx (p, fxModType);  fp.mod = getPadFx (p, fxMod);
+            fp.delay = getPadFx (p, fxDelay);  fp.feedback = getPadFx (p, fxFeedback);
+            fp.time = (int) getPadFx (p, fxTime);
+            fp.repeat = getPadFx (p, fxRepeat) > 0.5f;  fp.grid = (int) getPadFx (p, fxGrid);
+            fp.low = getPadFx (p, fxLow);  fp.mid = getPadFx (p, fxMid);  fp.high = getPadFx (p, fxHigh);
+            auto* L = padBus.getWritePointer (p * 2);
+            auto* R = padBus.getWritePointer (p * 2 + 1);
+            fxChain[(size_t) p].process (L, R, n, fp, bpm, playing && hasPpq, ppq, ppqPerSample);
+            const float target = padIsAudible (p) ? 1.0f : 0.0f;
+            float gNow = padGainNow[p];
+            for (int i = 0; i < n; ++i)
+            {
+                gNow += juce::jlimit (-slew, slew, target - gNow);
+                outL[i] += L[i] * gNow;
+                if (outR != nullptr) outR[i] += R[i] * gNow;
+            }
+            padGainNow[p] = gNow;
+        }
+    }
 
     // ---- tono (dark / bright) e livello d'uscita
     {
@@ -942,6 +1024,13 @@ void DiggerProcessor::getStateInformation (juce::MemoryBlock& dest)
         st.setProperty ("sliceParams", sp.joinIntoString (","), nullptr);
         st.setProperty ("stepSlices", ss.joinIntoString (","), nullptr);
         st.setProperty ("keys", keysPad.load(), nullptr);
+        juce::String so, mu;
+        for (int p = 0; p < kNumPads; ++p) { so << (padSolo[(size_t) p].load() ? "1" : "0"); mu << (padMute[(size_t) p].load() ? "1" : "0"); }
+        st.setProperty ("padSolo", so, nullptr);
+        juce::StringArray fx;
+        for (int p = 0; p < kNumPads; ++p) for (int k = 0; k < fxCount; ++k) fx.add (juce::String (getPadFx (p, k), 3));
+        st.setProperty ("padFx", fx.joinIntoString (","), nullptr);
+        st.setProperty ("padMute", mu, nullptr);
     }
     st.setProperty ("uiScale", uiScale, nullptr);
     {
@@ -977,6 +1066,15 @@ void DiggerProcessor::setStateInformation (const void* data, int size)
         if (ss.size() == kNumPads * kMaxSteps)
             for (int p = 0; p < kNumPads; ++p) for (int t = 0; t < kMaxSteps; ++t) stepSlice[(size_t) p][(size_t) t].store (ss[p * kMaxSteps + t].getIntValue());
         keysPad.store (juce::jlimit (-1, kNumPads - 1, (int) st.getProperty ("keys", -1)));
+        auto fx = juce::StringArray::fromTokens (st.getProperty ("padFx").toString(), ",", "");
+        if (fx.size() == kNumPads * fxCount)
+            for (int p = 0; p < kNumPads; ++p) for (int k = 0; k < fxCount; ++k) setPadFx (p, k, k == fxRepeat ? 0.0f : fx[p * fxCount + k].getFloatValue());
+        const auto so = st.getProperty ("padSolo").toString(), mu = st.getProperty ("padMute").toString();
+        for (int p = 0; p < kNumPads; ++p)
+        {
+            padSolo[(size_t) p].store (so.length() == kNumPads && so[p] == '1');
+            padMute[(size_t) p].store (mu.length() == kNumPads && mu[p] == '1');
+        }
         auto hp = juce::StringArray::fromTokens (st.getProperty ("heldPads").toString(), "|", "");
         const juce::ScopedLock lk (stateLock);
         for (int p = 0; p < kNumPads; ++p)

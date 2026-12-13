@@ -53,6 +53,7 @@ public:
     static constexpr int W = 1000, H = 1100;
     std::function<void (float)> onScale;        // il menu delle impostazioni cambia la grandezza della finestra
     bool pickMode = false;                      // PICK: clic sulla forma d'onda grande = nuovo inizio del pad scelto
+    bool fxOpen = false;                        // la finestrina FX del pad scelto (al posto della forma d'onda grande)
 
 private:
     using R = juce::Rectangle<int>;
@@ -96,13 +97,16 @@ private:
     R rPitchSlider() const  { return { 638, 114, 198, 26 }; }
     R rTape() const         { return { 636, 178, 98, 36 }; }
     R rGate() const         { return { 740, 178, 98, 36 }; }
-    R rMode (int i) const   { return { 862, 78 + i * 52, 120, 43 }; }
+    R rMode (int i) const   { return i == 0 ? R { 862, 78, 58, 43 } : R { 862, 78 + i * 52, 120, 43 }; }
+    R rSync() const         { return { 924, 78, 58, 43 }; }
     R rOverview() const     { return { 18, 240, 964, 118 }; }
     R rMarkers() const      { return { 30, 266, 940, 18 }; }
     R rOverWave() const     { return { 30, 286, 940, 62 }; }
     R rPad (int i) const    { static const int xs[4] = { 18, 262, 505, 749 }; return { xs[i % 4], 370 + (i / 4) * 160, 233, 150 }; }
     R rPadWave (int i) const    { auto r = rPad (i); return { r.getX() + 8, r.getY() + 27, r.getWidth() - 16, r.getHeight() - 27 - 55 }; }
-    R rPadTag (int i) const     { auto r = rPad (i); return { r.getX() + 44, r.getY() + 3, r.getWidth() - 47, 20 }; }
+    R rPadTag (int i) const     { auto r = rPad (i); return { r.getX() + 120, r.getY() + 3, r.getWidth() - 123, 20 }; }
+    R rPadSolo (int i) const    { auto r = rPad (i); return { r.getX() + 78, r.getY() + 5, 18, 16 }; }
+    R rPadMute (int i) const    { auto r = rPad (i); return { r.getX() + 98, r.getY() + 5, 18, 16 }; }
     R rPadWav (int i) const     { auto r = rPad (i); return { r.getX() + 8, r.getBottom() - 51, 106, 40 }; }
     R rPadMidi (int i) const    { auto r = rPad (i); return { r.getX() + 120, r.getBottom() - 51, 105, 40 }; }
     R rLock() const         { return { 18, 692, 84, 52 }; }
@@ -174,7 +178,19 @@ private:
     juce::String padLengthText (int beats) const;
 
     DiggerProcessor& proc;
-    enum class Drag { none, fader, envFader, pad, slice, wav, midi, seqMidi, overview, sliceWav };
+    enum class Drag { none, fader, envFader, pad, slice, wav, midi, seqMidi, overview, sliceWav, knob };
+    int dragKnob = -1; float knobStart = 0.0f;
+    void paintFx (juce::Graphics&);
+    void knob (juce::Graphics&, juce::Point<int> c, int radius, float norm, bool bipolar, juce::Colour, const juce::String& label, const juce::String& value) const;
+    // finestra FX: potenziometri e pulsanti
+    juce::Point<int> knobPos (int k) const;
+    int knobRadius (int k) const;
+    R rFxBtn() const        { return { 30, 834, 70, 28 }; }
+    R rModType (int i) const{ return { 410 + i * 66, 252, 62, 22 }; }
+    R rDlTime (int i) const { return { 700 + (i % 2) * 46, 268 + (i / 2) * 32, 43, 26 }; }
+    R rRepeat() const       { return { 806, 252, 164, 40 }; }
+    R rGrid (int i) const   { return { 806 + i * 42, 300, 38, 30 }; }
+    R rFxClose() const      { return { 806, 334, 164, 18 }; }
     int dragSlice = -1, dragEnv = -1;
     void moveStartTo (int x, bool snap);
     void showCrateInfo();

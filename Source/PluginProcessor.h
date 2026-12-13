@@ -2,6 +2,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Record.h"
 #include "PadRender.h"
+#include "PadFx.h"
 #include "Crate.h"
 
 // Paffetti Digger: suona i loop (pad) tagliati dal disco pescato, a tempo con Live.
@@ -74,6 +75,17 @@ public:
     float getSliceParam (int pad, int slice, int k) const   { return sliceParam[(size_t) pad][(size_t) slice][(size_t) k].load(); }
     void setSliceParam (int pad, int slice, int k, float v);
     std::array<std::atomic<int>, kNumPads> selSlice;          // fetta scelta in ogni pad (per i comandi e il sequencer)
+    // SOLO e MUTE di ogni pad (con almeno un SOLO acceso suonano solo i pad in SOLO)
+    std::array<std::atomic<bool>, kNumPads> padSolo, padMute;
+    bool padIsAudible (int pad) const;
+    // effetti di ogni pad (finestra FX): niente sul master
+    enum { fxCut = 0, fxRes, fxModType, fxMod, fxDelay, fxFeedback, fxTime, fxRepeat, fxGrid, fxLow, fxMid, fxHigh, fxCount };
+    static float fxDefault (int k)    { static const float v[fxCount] { 0.0f, 0.2f, 0.0f, 0.0f, 0.0f, 0.45f, 1.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f }; return v[k]; }
+    static float fxMin (int k)        { static const float v[fxCount] { -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -24.0f, -24.0f, -24.0f }; return v[k]; }
+    static float fxMax (int k)        { static const float v[fxCount] { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.9f, 3.0f, 1.0f, 3.0f, 12.0f, 12.0f, 12.0f }; return v[k]; }
+    float getPadFx (int pad, int k) const       { return padFx[(size_t) pad][(size_t) k].load(); }
+    void setPadFx (int pad, int k, float v)     { padFx[(size_t) pad][(size_t) k].store (juce::jlimit (fxMin (k), fxMax (k), v)); }
+    bool padHasFx (int pad) const;
     juce::File writeSliceWav (int pad, int slice);
     // il passo del sequencer può suonare una fetta (-1 = il pad intero)
     int getStepSlice (int pad, int step) const              { return stepSlice[(size_t) pad][(size_t) step].load(); }
@@ -170,6 +182,16 @@ private:
                    int slice = -1; int sliceA = 0, sliceB = 0; double rate = 1.0; bool reverse = false; float gain = 1.0f;
                    int semis = 0, variant = -1; };
     std::array<std::atomic<int>, kNumPads> padSlices;
+    std::array<std::array<std::atomic<float>, fxCount>, kNumPads> padFx;
+    float padGainNow[kNumPads] { 1, 1, 1, 1, 1, 1, 1, 1 };       // SOLO / MUTE dei pad, senza click
+    juce::AudioBuffer<float> padBus;                              // ogni pad suona nel suo canale, poi i suoi effetti, poi il mix
+    std::array<PadFxChain, kNumPads> fxChain;
+    // SYNC: con Live in play i loop seguono la griglia del progetto (posizione presa da Live)
+    bool syncNow = false;
+    double blockPpq = 0.0, ppqPerSample = 0.0;
+    int evOffset = 0;
+    std::atomic<float>* pSync = nullptr;
+    double syncedPos (int pad, int length, double beats, int offset) const;
     std::array<std::array<std::array<std::atomic<float>, slCount>, kMaxSlices>, kNumPads> sliceParam;
     std::array<std::array<std::atomic<int>, kMaxSteps>, kNumPads> stepSlice;
     std::array<std::vector<float>, kNumPads> uiAutoSlices;          // copie per l'interfaccia (stateLock)

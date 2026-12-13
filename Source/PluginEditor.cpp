@@ -137,6 +137,7 @@ bool DiggerPanel::stemAudible (int s) const
 
 bool DiggerPanel::padAudible (int pad) const
 {
+    if (! proc.padIsAudible (pad)) return false;
     const int s = defs[(size_t) pad].stem;
     if (s != stem::full) return stemAudible (s);
     for (int i = 0; i < stem::count; ++i) if (stemAudible (i)) return true;
@@ -211,6 +212,12 @@ double DiggerPanel::stateHash() const
     h += proc.filterSource.load() * 23.0 + proc.filterEra.load() * 29.0 + proc.filterKey.load() * 31.0 + (proc.filterBpm.load() ? 37.0 : 0.0);
     h += (double) (proc.getStatus().hashCode() % 1000) + (double) (hintTicks > 0 ? hintText.hashCode() % 997 : 0);
     h += proc.canGoBack() ? 0.11 : 0.0;
+    for (int p = 0; p < kNumPads; ++p)
+    {
+        for (int k = 0; k < DiggerProcessor::fxCount; ++k) h += proc.getPadFx (p, k) * (0.0021 * (k + 1) + 0.00031 * p);
+        h += (proc.padSolo[(size_t) p].load() ? 0.71 * (p + 1) : 0.0) + (proc.padMute[(size_t) p].load() ? 1.13 * (p + 1) : 0.0);
+    }
+    h += (fxOpen ? 9.1 : 0.0);
     h += proc.keysPad.load() * 3.3 + (proc.crate.isPreparingYours() ? 5.5 : 0.0) + (proc.crate.getFast() ? 7.7 : 0.0);
     for (int p = 0; p < kNumPads; ++p)
     {
@@ -318,7 +325,7 @@ void DiggerPanel::paint (juce::Graphics& g)
     const auto clip = g.getClipBounds();
     if (clip.intersects (R (0, 0, W, 70)))   paintTop (g);
     if (clip.intersects (R (0, 74, W, 160))) paintInfo (g);
-    if (clip.intersects (rOverview()))       paintOverview (g);
+    if (clip.intersects (rOverview()))       { if (fxOpen) paintFx (g); else paintOverview (g); }
     for (int p = 0; p < kNumPads; ++p) if (clip.intersects (rPad (p).expanded (4))) paintPad (g, p);
     if (clip.intersects (R (0, 688, W, 64))) paintStems (g);
     if (clip.intersects (rEdit()))           paintEdit (g);
@@ -457,9 +464,131 @@ void DiggerPanel::paintInfo (juce::Graphics& g)
 
     // ---- come suonano i pad
     const bool loop = par ("mode") < 0.5f;
-    btn (g, rMode (0), "LOOP", pal::green, loop, 11.0f);
+    btn (g, rMode (0), "LOOP", pal::green, loop, 9.0f);
+    {
+        const bool s = on ("sync");
+        auto f = key (g, rSync(), s ? pal::aqua : pal::body);
+        pixelText (g, "SYNC", f.reduced (4, 0), 8.0f, s ? pal::bg : pal::aqua, J::centred);
+    }
     btn (g, rMode (1), "TRIG", pal::green, ! loop, 11.0f);
     btn (g, rMode (2), "PICK", pal::aqua, pickMode, 11.0f);
+}
+
+juce::Point<int> DiggerPanel::knobPos (int k) const
+{
+    switch (k)
+    {
+        case DiggerProcessor::fxLow:      return { 104, 312 };
+        case DiggerProcessor::fxMid:      return { 156, 312 };
+        case DiggerProcessor::fxHigh:     return { 208, 312 };
+        case DiggerProcessor::fxCut:      return { 290, 306 };
+        case DiggerProcessor::fxRes:      return { 362, 316 };
+        case DiggerProcessor::fxMod:      return { 474, 318 };
+        case DiggerProcessor::fxDelay:    return { 596, 306 };
+        case DiggerProcessor::fxFeedback: return { 664, 302 };
+        default:                          return { -100, -100 };
+    }
+}
+
+int DiggerPanel::knobRadius (int k) const
+{
+    switch (k)
+    {
+        case DiggerProcessor::fxCut: case DiggerProcessor::fxDelay: return 26;
+        case DiggerProcessor::fxMod: return 22;
+        case DiggerProcessor::fxFeedback: return 17;
+        default: return 15;
+    }
+}
+
+void DiggerPanel::knob (juce::Graphics& g, juce::Point<int> c, int radius, float norm, bool bipolar, juce::Colour col,
+                        const juce::String& label, const juce::String& value) const
+{
+    const float cx = (float) c.x, cy = (float) c.y, r = (float) radius;
+    const float a0 = juce::MathConstants<float>::pi * 0.75f, a1 = juce::MathConstants<float>::pi * 2.25f;
+    const float av = a0 + juce::jlimit (0.0f, 1.0f, norm) * (a1 - a0);
+    // tacche intorno
+    for (int t = 0; t <= 10; ++t)
+    {
+        const float a = a0 + (a1 - a0) * (float) t / 10.0f;
+        g.setColour (pal::rim.brighter (0.4f));
+        g.fillRect (juce::Rectangle<float> (cx + std::cos (a) * (r + 6.0f) - 1.5f, cy + std::sin (a) * (r + 6.0f) - 1.5f, 3.0f, 3.0f));
+    }
+    // arco del valore
+    juce::Path arc;
+    const float from = bipolar ? (a0 + a1) * 0.5f : a0;
+    arc.addCentredArc (cx, cy, r + 2.0f, r + 2.0f, 0.0f, juce::jmin (from, av) + juce::MathConstants<float>::halfPi,
+                       juce::jmax (from, av) + juce::MathConstants<float>::halfPi, true);
+    g.setColour (col); g.strokePath (arc, juce::PathStrokeType (3.0f));
+    // corpo
+    g.setColour (pal::edge); g.fillEllipse (cx - r, cy - r + 3.0f, r * 2.0f, r * 2.0f);
+    g.setColour (pal::body.brighter (0.15f)); g.fillEllipse (cx - r, cy - r, r * 2.0f, r * 2.0f);
+    g.setColour (pal::body.darker (0.2f)); g.fillEllipse (cx - r * 0.72f, cy - r * 0.72f, r * 1.44f, r * 1.44f);
+    g.setColour (pal::edge); g.drawEllipse (cx - r, cy - r, r * 2.0f, r * 2.0f, 2.0f);
+    // indicatore
+    g.setColour (pal::cream);
+    g.drawLine (cx + std::cos (av) * r * 0.25f, cy + std::sin (av) * r * 0.25f, cx + std::cos (av) * r * 0.9f, cy + std::sin (av) * r * 0.9f, 3.0f);
+    pixelText (g, label, { c.x - 50, c.y - radius - 22, 100, 10 }, 6.0f, pal::tan, J::centred);
+    vtText (g, value, { c.x - 50, c.y + radius + 5, 100, 18 }, 18.0f, pal::yellow, J::centred);
+}
+
+void DiggerPanel::paintFx (juce::Graphics& g)
+{
+    const int sel = proc.selectedPad;
+    const auto col = pal::ofStem (defs[(size_t) sel].stem);
+    panelBox (g, rOverview(), pal::edge);
+    R head (30, 250, 40, 98);
+    g.setColour (col); g.fillRect (head);
+    pixelText (g, "FX", { 30, 260, 40, 14 }, 8.0f, pal::bg, J::centred);
+    pixelText (g, "PAD", { 30, 292, 40, 10 }, 6.0f, pal::bg, J::centred);
+    pixelText (g, juce::String (sel + 1), { 30, 306, 40, 22 }, 16.0f, pal::bg, J::centred);
+    auto sep = [&g] (int x) { g.setColour (pal::rim); g.fillRect (x, 252, 2, 96); };
+    sep (238); sep (402); sep (548); sep (796);
+    auto db = [] (float v) { return std::abs (v) < 0.05f ? juce::String ("0") : (v > 0 ? "+" : "") + juce::String (v, 1); };
+
+    // EQ
+    pixelText (g, "EQ", { 82, 250, 150, 10 }, 7.0f, pal::cream);
+    const char* bands[3] = { "LOW", "MID", "HIGH" };
+    for (int b = 0; b < 3; ++b)
+    {
+        const int k = DiggerProcessor::fxLow + b;
+        const float v = proc.getPadFx (sel, k);
+        knob (g, knobPos (k), knobRadius (k), (v + 24.0f) / 36.0f, false, pal::cream, bands[b], db (v));
+    }
+
+    // FILTER
+    const float cut = proc.getPadFx (sel, DiggerProcessor::fxCut), res = proc.getPadFx (sel, DiggerProcessor::fxRes);
+    pixelText (g, "FILTER", { 248, 250, 150, 10 }, 7.0f, pal::orange);
+    knob (g, knobPos (DiggerProcessor::fxCut), knobRadius (DiggerProcessor::fxCut), (cut + 1.0f) * 0.5f, true, pal::orange, "",
+          std::abs (cut) < 0.01f ? juce::String ("OFF") : (cut < 0 ? "LOW " : "HIGH ") + juce::String (juce::roundToInt (std::abs (cut) * 100.0f)));
+    knob (g, knobPos (DiggerProcessor::fxRes), knobRadius (DiggerProcessor::fxRes), res, false, pal::orange, "RES", juce::String (juce::roundToInt (res * 100.0f)));
+
+    // PHASER / FLANGER
+    const int mt = (int) proc.getPadFx (sel, DiggerProcessor::fxModType);
+    const float mod = proc.getPadFx (sel, DiggerProcessor::fxMod);
+    btn (g, rModType (0), "PHASER", pal::green, mt == 0, 6.0f);
+    btn (g, rModType (1), "FLANGER", pal::green, mt == 1, 6.0f);
+    knob (g, knobPos (DiggerProcessor::fxMod), knobRadius (DiggerProcessor::fxMod), mod, false, pal::green, "",
+          mod < 0.01f ? juce::String ("OFF") : juce::String (juce::roundToInt (mod * 100.0f)));
+
+    // TAPE DELAY
+    const float dl = proc.getPadFx (sel, DiggerProcessor::fxDelay), fb = proc.getPadFx (sel, DiggerProcessor::fxFeedback);
+    pixelText (g, "TAPE DELAY", { 558, 250, 140, 10 }, 7.0f, pal::aqua);
+    knob (g, knobPos (DiggerProcessor::fxDelay), knobRadius (DiggerProcessor::fxDelay), dl, false, pal::aqua, "",
+          dl < 0.01f ? juce::String ("OFF") : juce::String (juce::roundToInt (dl * 100.0f)));
+    knob (g, knobPos (DiggerProcessor::fxFeedback), knobRadius (DiggerProcessor::fxFeedback), fb / 0.9f, false, pal::aqua, "FDBK",
+          juce::String (juce::roundToInt (fb / 0.9f * 100.0f)));
+    const int tm = (int) proc.getPadFx (sel, DiggerProcessor::fxTime);
+    const char* times[4] = { "1/16", "1/8", "1/8.", "1/4" };
+    for (int i = 0; i < 4; ++i) btn (g, rDlTime (i), times[i], pal::aqua, tm == i, 6.0f);
+
+    // BEAT REPEAT
+    const bool rp = proc.getPadFx (sel, DiggerProcessor::fxRepeat) > 0.5f;
+    btn (g, rRepeat(), rp ? "REPEAT ON" : "BEAT REPEAT", pal::yellow, rp, 8.0f);
+    const int gr = (int) proc.getPadFx (sel, DiggerProcessor::fxGrid);
+    const char* grids[4] = { "1/4", "1/8", "1/16", "1/32" };
+    for (int i = 0; i < 4; ++i) btn (g, rGrid (i), grids[i], pal::yellow, gr == i, 6.0f);
+    pixelText (g, "CLOSE FX", rFxClose(), 6.0f, pal::tan, J::centred);
 }
 
 void DiggerPanel::paintOverview (juce::Graphics& g)
@@ -599,8 +728,22 @@ void DiggerPanel::paintPad (juce::Graphics& g, int p)
         g.setColour (pal::edge); g.drawRect (h, 1);
         pixelText (g, "HOLD", h.reduced (3, 0), 6.0f, heldPad ? pal::cream : pal::bg, J::centred);
     }
+    for (int k = 0; k < 2; ++k)
+    {
+        const bool lit = k == 0 ? proc.padSolo[(size_t) p].load() : proc.padMute[(size_t) p].load();
+        auto b = k == 0 ? rPadSolo (p) : rPadMute (p);
+        g.setColour (lit ? (k == 0 ? pal::yellow : pal::red) : col.darker (0.3f)); g.fillRect (b);
+        g.setColour (pal::edge); g.drawRect (b, 1);
+        pixelText (g, k == 0 ? "S" : "M", b, 6.0f, lit && k == 1 ? pal::cream : pal::bg, J::centred);
+    }
     pixelText (g, juce::String (stem::label (d.stem)) + " " + padLengthText (d.numBeats) + " v",
-               { strip.getX() + 76, strip.getY() + 1, strip.getWidth() - 82, 18 }, 7.0f, pal::bg, J::centredRight);
+               { strip.getX() + 120, strip.getY() + 1, strip.getWidth() - 124, 18 }, 7.0f, pal::bg, J::centredRight);
+    if (proc.padHasFx (p))
+    {
+        R fx (r.getX() + 11, r.getY() + 31, 22, 12);
+        g.setColour (pal::orange); g.fillRect (fx);
+        pixelText (g, "FX", fx, 6.0f, pal::bg, J::centred);
+    }
 
     // forma d'onda del loop
     auto w = rPadWave (p);
@@ -690,12 +833,12 @@ void DiggerPanel::paintEdit (juce::Graphics& g)
     const auto& d = defs[(size_t) sel];
     const auto col = pal::ofStem (d.stem);
     panelBox (g, rEdit());
-    R tag (30, 770, 70, 92);
+    R tag (30, 770, 70, 60);
     g.setColour (col); g.fillRect (tag);
     g.setColour (pal::edge); g.drawRect (tag, 2);
     pixelText (g, "PAD", { 36, 780, 60, 12 }, 7.0f, pal::bg, J::centred);
-    pixelText (g, juce::String (sel + 1), { 36, 798, 60, 26 }, 20.0f, pal::bg, J::centred);
-    pixelText (g, stem::label (d.stem), { 34, 836, 62, 12 }, 6.0f, pal::bg, J::centred);
+    pixelText (g, juce::String (sel + 1), { 36, 794, 60, 26 }, 20.0f, pal::bg, J::centred);
+    btn (g, rFxBtn(), "FX", pal::orange, fxOpen || proc.padHasFx (sel), 8.0f);
 
     auto screenBox = [&g] (R t, const juce::String& txt, bool lit)
     {
@@ -930,6 +1073,20 @@ void DiggerPanel::mouseDown (const juce::MouseEvent& e)
     else if (hit (rTape()))         flip ("tape");
     else if (hit (rGate()))         flip ("gate");
     else if (hit (rMode (0)))       setPar ("mode", 0.0f);
+    else if (hit (rSync()))         flip ("sync");
+    else if (hit (rFxBtn()))        fxOpen = ! fxOpen;
+    else if (fxOpen && rOverview().contains (p))
+    {
+        for (int k = 0; k < DiggerProcessor::fxCount; ++k)
+            if (k != DiggerProcessor::fxModType && k != DiggerProcessor::fxTime && k != DiggerProcessor::fxRepeat && k != DiggerProcessor::fxGrid
+                && p.getDistanceFrom (knobPos (k)) <= knobRadius (k) + 6)
+            { drag = Drag::knob; dragKnob = k; knobStart = proc.getPadFx (sel, k); }
+        for (int i = 0; i < 2; ++i) if (hit (rModType (i))) proc.setPadFx (sel, DiggerProcessor::fxModType, (float) i);
+        for (int i = 0; i < 4; ++i) if (hit (rDlTime (i))) proc.setPadFx (sel, DiggerProcessor::fxTime, (float) i);
+        for (int i = 0; i < 4; ++i) if (hit (rGrid (i))) proc.setPadFx (sel, DiggerProcessor::fxGrid, (float) i);
+        if (hit (rRepeat())) proc.setPadFx (sel, DiggerProcessor::fxRepeat, proc.getPadFx (sel, DiggerProcessor::fxRepeat) > 0.5f ? 0.0f : 1.0f);
+        if (hit (rFxClose())) fxOpen = false;
+    }
     else if (hit (rMode (1)))       setPar ("mode", 1.0f);
     else if (hit (rMode (2)))       pickMode = ! pickMode;
 
@@ -1041,6 +1198,8 @@ void DiggerPanel::mouseDown (const juce::MouseEvent& e)
                 if (hit (rPadWav (i)))          { selectPad (i); drag = Drag::wav; }
                 else if (hit (rPadMidi (i)))    { selectPad (i); drag = Drag::midi; }
                 else if (rPadHold (i).contains (p)) { selectPad (i); proc.setHeld (i, ! proc.isHeld (i)); }
+                else if (rPadSolo (i).contains (p)) { proc.padSolo[(size_t) i].store (! proc.padSolo[(size_t) i].load()); }
+                else if (rPadMute (i).contains (p)) { proc.padMute[(size_t) i].store (! proc.padMute[(size_t) i].load()); }
                 else if (rPadTag (i).contains (p)) { selectPad (i); showStemMenu (i); }
                 else if (const int sl = sliceAt (i, p); sl >= 0)
                 {
@@ -1071,6 +1230,17 @@ void DiggerPanel::mouseDrag (const juce::MouseEvent& e)
     {
         const float norm = juce::jlimit (0.0f, 1.0f, (float) (e.x - dragTrack.getX() - 7) / (float) (dragTrack.getWidth() - 14));
         dragParam->setValueNotifyingHost (norm);
+    }
+    else if (drag == Drag::knob && dragKnob >= 0)
+    {
+        // potenziometro: su = più, giù = meno (200 pixel = tutta la corsa)
+        const int k = dragKnob;
+        const float range = DiggerProcessor::fxMax (k) - DiggerProcessor::fxMin (k);
+        float v = knobStart - (float) e.getDistanceFromDragStartY() / 200.0f * range;
+        if (k >= DiggerProcessor::fxLow && std::abs (v) < 0.6f) v = 0.0f;            // EQ: si ferma sullo zero
+        if (k == DiggerProcessor::fxCut && std::abs (v) < 0.03f) v = 0.0f;           // FILTER: si ferma su OFF
+        proc.setPadFx (proc.selectedPad, k, v);
+        repaint (rOverview());
     }
     else if (drag == Drag::overview && (e.getDistanceFromDragStart() > 2 || pickMode)) moveStartTo (e.x, ! e.mods.isCommandDown());
     else if (drag == Drag::envFader && dragEnv >= 0)
@@ -1120,6 +1290,13 @@ void DiggerPanel::mouseDoubleClick (const juce::MouseEvent& e)
     const auto p = e.getPosition();
     if (rPitchSlider().expanded (4, 6).contains (p))        setPar ("pitch", 0.0f);
     else if (rNudgeText().contains (p))                     proc.resetNudge (proc.selectedPad);
+    else if (fxOpen && rOverview().contains (p))
+    {
+        for (int k = 0; k < DiggerProcessor::fxCount; ++k)
+            if (p.getDistanceFrom (knobPos (k)) <= knobRadius (k) + 6 && k != DiggerProcessor::fxModType && k != DiggerProcessor::fxTime
+                && k != DiggerProcessor::fxRepeat && k != DiggerProcessor::fxGrid)
+                proc.setPadFx (proc.selectedPad, k, DiggerProcessor::fxDefault (k));
+    }
     else if (rEdit().contains (p))
     {
         for (int k = 0; k < DiggerProcessor::envCount; ++k)
