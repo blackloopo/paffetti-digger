@@ -252,6 +252,13 @@ void Crate::run()
         if (f.source.isNotEmpty())  { cmd.add ("--contiene"); cmd.add (f.source); }
         if (f.era.isNotEmpty())     { cmd.add ("--anno"); cmd.add (f.era); }
 
+        // sul T7 (exFAT) macOS crea file nascosti "._qualcosa" accanto ai file veri: dentro il venv di Python
+        // fanno fallire l'avvio (site.py li legge come .pth). Si tolgono prima di ogni lancio.
+        for (auto& f : e.getChildFile ("venv").findChildFiles (juce::File::findFiles, true, "._*"))
+            f.deleteFile();
+        for (auto& f : e.findChildFiles (juce::File::findFiles, false, "._*"))
+            f.deleteFile();
+
         juce::ChildProcess proc;
         if (! proc.start (cmd, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr))
         {
