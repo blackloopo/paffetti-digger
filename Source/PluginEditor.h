@@ -54,6 +54,7 @@ public:
     std::function<void (float)> onScale;        // il menu delle impostazioni cambia la grandezza della finestra
     bool pickMode = false;                      // PICK: clic sulla forma d'onda grande = nuovo inizio del pad scelto
     bool fxOpen = false;                        // la finestrina FX del pad scelto (al posto della forma d'onda grande)
+    bool zoomOpen = false;                      // ZOOM: il pad scelto grande, al posto degli 8 pad
 
 private:
     using R = juce::Rectangle<int>;
@@ -178,7 +179,7 @@ private:
     juce::String padLengthText (int beats) const;
 
     DiggerProcessor& proc;
-    enum class Drag { none, fader, envFader, pad, slice, wav, midi, seqMidi, overview, sliceWav, knob };
+    enum class Drag { none, fader, envFader, pad, slice, wav, midi, seqMidi, overview, sliceWav, knob, repeat };
     int dragKnob = -1; float knobStart = 0.0f;
     void paintFx (juce::Graphics&);
     void knob (juce::Graphics&, juce::Point<int> c, int radius, float norm, bool bipolar, juce::Colour, const juce::String& label, const juce::String& value) const;
@@ -186,11 +187,22 @@ private:
     juce::Point<int> knobPos (int k) const;
     int knobRadius (int k) const;
     R rFxBtn() const        { return { 30, 834, 70, 28 }; }
-    R rModType (int i) const{ return { 410 + i * 66, 252, 62, 22 }; }
-    R rDlTime (int i) const { return { 700 + (i % 2) * 46, 268 + (i / 2) * 32, 43, 26 }; }
-    R rRepeat() const       { return { 806, 252, 164, 40 }; }
-    R rGrid (int i) const   { return { 806 + i * 42, 300, 38, 30 }; }
-    R rFxClose() const      { return { 806, 334, 164, 18 }; }
+    R rModType (int i) const{ return { 346, 256 + i * 22, 58, 19 }; }
+    R rLfoBtn (int i) const { return { 548, 256 + i * 22, 46, 19 }; }      // 0 FILT, 1 MOD, 2 forma
+    R rDlTime (int i) const { return { 698 + (i % 2) * 42, 262 + (i / 2) * 28, 40, 24 }; }
+    R rRepeat() const       { return { 792, 250, 178, 36 }; }
+    R rGrid (int i) const   { return { 792 + i * 45, 292, 42, 26 }; }
+    R rFxClose() const      { return { 792, 334, 178, 18 }; }
+    static bool isKnob (int k);
+    // ZOOM: il pad scelto grande, al posto degli 8 pad
+    R rZoomBtn (int i) const    { auto w = rPadWave (i); return { w.getRight() - 36, w.getY() + 3, 33, 14 }; }
+    R rZoomArea() const         { return { 18, 370, 964, 310 }; }
+    R rZoomWave() const         { return { 30, 404, 940, 264 }; }
+    R rZoomClose() const        { return { 862, 376, 108, 22 }; }
+    std::vector<float> zoomPeaks;
+    int zoomPeaksPad = -1, zoomPeaksVersion = -1;
+    void paintZoom (juce::Graphics&);
+    void buildZoomPeaks();
     int dragSlice = -1, dragEnv = -1;
     void moveStartTo (int x, bool snap);
     void showCrateInfo();

@@ -469,6 +469,49 @@ int main (int argc, char** argv)
         check (std::isfinite (ph1) && std::isfinite (fl1) && ph1 > 0.01f && fl1 > 0.01f, "PHASER e FLANGER suonano (niente silenzi o errori)");
     }
     {
+        // COMP sul pad FULL (tutto il disco): poco = un po' più pieno, tanto = schiacciato (picco/rms molto più basso)
+        auto crest = [&] (float& rmsOut)
+        {
+            juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36, (juce::uint8) 100), 0);
+            auto a = run (*proc, ph, sr, 2.0, &on);
+            juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36), 0);
+            run (*proc, ph, sr, 0.3, &off);
+            float pk = 0.0f; for (int i = (int) (0.05 * sr); i < (int) a.size(); ++i) pk = juce::jmax (pk, std::abs (a[(size_t) i]));
+            rmsOut = rms (a, (int) (0.05 * sr), (int) a.size());
+            return pk / juce::jmax (1.0e-6f, rmsOut);
+        };
+        float r0, r1, r2;
+        const float c0 = crest (r0);
+        proc->setPadFx (0, DiggerProcessor::fxComp, 0.15f);
+        const float c1 = crest (r1);
+        proc->setPadFx (0, DiggerProcessor::fxComp, 1.0f);
+        const float c2 = crest (r2);
+        proc->setPadFx (0, DiggerProcessor::fxComp, 0.0f);
+        run (*proc, ph, sr, 0.3);
+        std::cout << "  COMP picco/rms: spento " << c0 << " (rms " << r0 << "), poco " << c1 << " (rms " << r1 << "), tutto " << c2 << " (rms " << r2 << ")\n";
+        check (c1 < c0 && c2 < c0 * 0.7f && r1 > r0 && r2 > r1 && r2 < 0.9f, "COMP: poco = più pieno, tutto = schiacciato, senza esplodere");
+    }
+    {
+        // LFO sul filtro della voce, 1/4: il volume si apre e si chiude a ogni battito
+        proc->setPadFx (1, DiggerProcessor::fxCut, -0.55f);
+        proc->setPadFx (1, DiggerProcessor::fxLfoDepth, 1.0f);
+        proc->setPadFx (1, DiggerProcessor::fxLfoRate, 2.0f);
+        proc->setPadFx (1, DiggerProcessor::fxLfoFilter, 1.0f);
+        ph.playing = true; ph.ppq = 0.0;
+        juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36 + 1, (juce::uint8) 100), 0);
+        auto a = run (*proc, ph, sr, 2.0, &on);
+        juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36 + 1), 0);
+        run (*proc, ph, sr, 0.2, &off);
+        ph.playing = false; run (*proc, ph, sr, 0.3);
+        // finestre di 1/8 di battito: devono alternare forte e piano con periodo di un battito
+        const double beat = 60.0 / 124.0;
+        std::vector<float> w; for (double t = 0.2; t + beat / 8 < 1.9; t += beat / 8) w.push_back (rms (a, (int) (t * sr), (int) ((t + beat / 8) * sr)));
+        float mx = 0, mn = 1e9f; for (auto v : w) { mx = juce::jmax (mx, v); mn = juce::jmin (mn, v); }
+        std::cout << "  LFO sul filtro: rms tra " << mn << " e " << mx << "\n";
+        check (mx > mn * 3.0f, "LFO: il filtro si apre e si chiude a tempo");
+        for (int k : { (int) DiggerProcessor::fxCut, (int) DiggerProcessor::fxLfoDepth }) proc->setPadFx (1, k, DiggerProcessor::fxDefault (k));
+    }
+    {
         // TAPE DELAY sul pad della voce: dopo aver lasciato il tasto restano le ripetizioni
         auto tailAfter = [&] ()
         {
@@ -656,7 +699,13 @@ int main (int argc, char** argv)
             proc->setPadFx (5, DiggerProcessor::fxModType, 1.0f); proc->setPadFx (5, DiggerProcessor::fxDelay, 0.35f);
             proc->setPadFx (5, DiggerProcessor::fxRepeat, 1.0f);
             if (auto* de = dynamic_cast<DiggerEditor*> (ed.get())) de->getPanel().fxOpen = true;
+            proc->setPadFx (5, DiggerProcessor::fxComp, 0.4f); proc->setPadFx (5, DiggerProcessor::fxLfoDepth, 0.7f);
+            proc->setPadFx (5, DiggerProcessor::fxLfoMod, 1.0f); proc->setPadFx (5, DiggerProcessor::fxLfoRate, 4.0f);
             snapshot (*ed, outDir.getChildFile ("ui_fx.png"));
+            if (auto* de = dynamic_cast<DiggerEditor*> (ed.get())) { de->getPanel().fxOpen = false; de->getPanel().zoomOpen = true; }
+            snapshot (*ed, outDir.getChildFile ("ui_zoom.png"));
+            if (auto* de = dynamic_cast<DiggerEditor*> (ed.get())) de->getPanel().zoomOpen = false;
+            for (int k = 0; k < DiggerProcessor::fxCount; ++k) proc->setPadFx (5, k, DiggerProcessor::fxDefault (k));
             proc->padSolo[1].store (false); proc->padMute[3].store (false);
             proc->setPadFx (5, DiggerProcessor::fxRepeat, 0.0f);
         }

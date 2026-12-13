@@ -83,7 +83,7 @@ void DiggerProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
 bool DiggerProcessor::padHasFx (int pad) const
 {
-    return std::abs (getPadFx (pad, fxLow)) > 0.05f || std::abs (getPadFx (pad, fxMid)) > 0.05f || std::abs (getPadFx (pad, fxHigh)) > 0.05f
+    return getPadFx (pad, fxComp) > 0.01f || getPadFx (pad, fxLfoDepth) > 0.01f || std::abs (getPadFx (pad, fxLow)) > 0.05f || std::abs (getPadFx (pad, fxMid)) > 0.05f || std::abs (getPadFx (pad, fxHigh)) > 0.05f
         || std::abs (getPadFx (pad, fxCut)) > 0.01f || getPadFx (pad, fxMod) > 0.01f || getPadFx (pad, fxDelay) > 0.01f || getPadFx (pad, fxRepeat) > 0.5f;
 }
 
@@ -767,6 +767,10 @@ void DiggerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
             fp.time = (int) getPadFx (p, fxTime);
             fp.repeat = getPadFx (p, fxRepeat) > 0.5f;  fp.grid = (int) getPadFx (p, fxGrid);
             fp.low = getPadFx (p, fxLow);  fp.mid = getPadFx (p, fxMid);  fp.high = getPadFx (p, fxHigh);
+            fp.comp = getPadFx (p, fxComp);
+            fp.lfoRate = juce::roundToInt (getPadFx (p, fxLfoRate));  fp.lfoDepth = getPadFx (p, fxLfoDepth);
+            fp.lfoShape = juce::roundToInt (getPadFx (p, fxLfoShape));
+            fp.lfoFilter = getPadFx (p, fxLfoFilter) > 0.5f;  fp.lfoMod = getPadFx (p, fxLfoMod) > 0.5f;
             auto* L = padBus.getWritePointer (p * 2);
             auto* R = padBus.getWritePointer (p * 2 + 1);
             fxChain[(size_t) p].process (L, R, n, fp, bpm, playing && hasPpq, ppq, ppqPerSample);

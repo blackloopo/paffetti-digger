@@ -79,10 +79,11 @@ public:
     std::array<std::atomic<bool>, kNumPads> padSolo, padMute;
     bool padIsAudible (int pad) const;
     // effetti di ogni pad (finestra FX): niente sul master
-    enum { fxCut = 0, fxRes, fxModType, fxMod, fxDelay, fxFeedback, fxTime, fxRepeat, fxGrid, fxLow, fxMid, fxHigh, fxCount };
-    static float fxDefault (int k)    { static const float v[fxCount] { 0.0f, 0.2f, 0.0f, 0.0f, 0.0f, 0.45f, 1.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f }; return v[k]; }
-    static float fxMin (int k)        { static const float v[fxCount] { -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -24.0f, -24.0f, -24.0f }; return v[k]; }
-    static float fxMax (int k)        { static const float v[fxCount] { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.9f, 3.0f, 1.0f, 3.0f, 12.0f, 12.0f, 12.0f }; return v[k]; }
+    enum { fxCut = 0, fxRes, fxModType, fxMod, fxDelay, fxFeedback, fxTime, fxRepeat, fxGrid, fxLow, fxMid, fxHigh,
+           fxComp, fxLfoRate, fxLfoDepth, fxLfoShape, fxLfoFilter, fxLfoMod, fxCount };
+    static float fxDefault (int k)    { static const float v[fxCount] { 0, 0.2f, 0, 0, 0, 0.45f, 1, 0, 2, 0, 0, 0,   0, 2, 0, 0, 1, 0 }; return v[k]; }
+    static float fxMin (int k)        { static const float v[fxCount] { -1, 0, 0, 0, 0, 0, 0, 0, 0, -24, -24, -24,   0, 0, 0, 0, 0, 0 }; return v[k]; }
+    static float fxMax (int k)        { static const float v[fxCount] { 1, 1, 1, 1, 1, 0.9f, 3, 1, 3, 12, 12, 12,    1, 6, 1, 2, 1, 1 }; return v[k]; }
     float getPadFx (int pad, int k) const       { return padFx[(size_t) pad][(size_t) k].load(); }
     void setPadFx (int pad, int k, float v)     { padFx[(size_t) pad][(size_t) k].store (juce::jlimit (fxMin (k), fxMax (k), v)); }
     bool padHasFx (int pad) const;

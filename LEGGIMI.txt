@@ -28,6 +28,18 @@ a tempo; gli stem separati arrivano dopo, in sottofondo, e si aggiungono da soli
 La separazione ora usa tutti i core e, se va, la scheda grafica del Mac.
 Impostazioni > FAST stems: circa 4 volte più veloce, un po' meno pulito.
 
+NOVITÀ 0.6
+BEAT REPEAT ora suona solo finché tieni premuto: il pulsante grande (alla griglia scelta)
+  oppure direttamente 1/4, 1/8, 1/16, 1/32. Lasci e il pad riprende normale.
+COMP per ogni pad (nella finestra FX): tre bande stile OTT / MPC / BOUM.
+  Poco = più corpo e botta (il colpo passa), tanto = schiacciato e saturato.
+LFO per ogni pad (nella finestra FX): RATE a tempo (1/16 ... 4 battute, in fase con Live),
+  DEPTH, forma SINE / TRI / SQR; FILT muove il cutoff del filtro, MOD muove phaser o flanger.
+  Col filtro a OFF e FILT acceso, l'LFO apre e chiude un passa basso.
+ZOOM su ogni pad (in alto a destra nella forma d'onda): il pad scelto grande al posto degli 8,
+  con battiti e fette numerate: clic su una fetta = la scegli e la senti, trascinala fuori = WAV.
+  Le fette scelte qui vanno nei passi del sequencer. CLOSE ZOOM torna agli 8 pad.
+
 NOVITÀ 0.5
 SYNC (accanto a LOOP, acceso di base): con Live in play ogni loop sta sulla griglia del progetto,
   anche quelli in HOLD da un altro disco, a qualunque punto lo fai partire.

@@ -18,6 +18,7 @@ void PadFxChain::prepare (double sampleRate)
         dlBuf[c].assign ((size_t) (sr * 2.5) + 4, 0.0f);        // delay: fino a 2.5 s
         hist[c].assign ((size_t) (sr * 4.0) + 4, 0.0f);         // repeat: ultimi 4 s
     }
+    lfoBuf.assign (8192, 0.0f);
     reset();
 }
 
@@ -25,6 +26,8 @@ void PadFxChain::reset()
 {
     for (auto& b : eq) for (int c = 0; c < 2; ++c) b.z1[c] = b.z2[c] = 0.0f;
     for (int k = 0; k < 3; ++k) { eqNow[k] = 0.0f; eqSet[k] = 99.0f; }
+    compNow = 0.0f; lfoPhase = 0.0;
+    for (int c = 0; c < 2; ++c) { cLp1[c] = cLp2[c] = cHp1[c] = cHpIn[c] = 0.0f; for (auto& e : cEnv) e[c] = 0.0f; }
     cutNow = 0.0f; modNow = 0.0f; dlyNow = 0.0f; tail = 0.0f; dlTimeNow = -1.0f;
     rptOn = false; rptMix = 0.0f; rptGridNow = -1;
     for (int c = 0; c < 2; ++c)
@@ -144,14 +147,91 @@ void PadFxChain::process (float* L, float* R, int n, const PadFxParams& p, doubl
         else for (auto& q : eq) for (int c = 0; c < 2; ++c) q.z1[c] = q.z2[c] = 0.0f;
     }
 
+    // ================= COMP: tre bande (sotto 150 Hz, in mezzo, sopra 2.5 kHz), giù le punte e su il resto, poi saturazione
+    {
+        const float target = p.comp;
+        const float lpA = 1.0f - std::exp (-juce::MathConstants<float>::twoPi * 150.0f / srf);
+        const float hpA = 1.0f - std::exp (-juce::MathConstants<float>::twoPi * 2500.0f / srf);
+        // poco COMP = attacco lento (il colpo passa: botta tipo MPC); tanto COMP = attacco veloce (schiaccia tutto)
+        const float attMs = 0.0005f + 0.009f * (1.0f - target);
+        const float att = 1.0f - std::exp (-1.0f / (attMs * srf)), rel = 1.0f - std::exp (-1.0f / ((0.05f + 0.05f * (1.0f - target)) * srf));
+        for (int i = 0; i < n; ++i)
+        {
+            compNow += (target - compNow) * smooth;
+            if (compNow < 0.003f) { for (int c = 0; c < 2; ++c) { cLp1[c] += lpA * (ch[c][i] - cLp1[c]); cLp2[c] += lpA * (cLp1[c] - cLp2[c]); cHp1[c] += hpA * (ch[c][i] - cHp1[c]); } continue; }
+            const float amt = compNow;
+            const float thrDown = -8.0f - 20.0f * amt, ratio = 2.0f + 10.0f * amt;        // giù sopra la soglia
+            const float thrUp = -30.0f - 6.0f * amt, upMax = 14.0f * amt;               // su sotto la soglia (come OTT)
+            // guadagno automatico: rimette quello che la compressione toglie (e un po' di più quando si spinge)
+            const float makeup = juce::Decibels::decibelsToGain (-thrDown * (1.0f - 1.0f / ratio) * (0.55f + 0.25f * amt));
+            const float drive = 1.0f + 2.5f * amt;
+            for (int c = 0; c < 2; ++c)
+            {
+                const float x = ch[c][i];
+                cLp1[c] += lpA * (x - cLp1[c]); cLp2[c] += lpA * (cLp1[c] - cLp2[c]);
+                const float low = cLp2[c];
+                cHp1[c] += hpA * (x - cHp1[c]);
+                const float high = x - cHp1[c];
+                const float mid = x - low - high;
+                float band[3] = { low, mid, high };
+                float y = 0.0f;
+                for (int b = 0; b < 3; ++b)
+                {
+                    const float lvl = std::abs (band[b]);
+                    float& e = cEnv[b][c];
+                    e += (lvl > e ? att : rel) * (lvl - e);
+                    const float db = juce::Decibels::gainToDecibels (e + 1.0e-6f, -100.0f);
+                    float gdb = 0.0f;
+                    if (db > thrDown) gdb = (thrDown - db) * (1.0f - 1.0f / ratio);
+                    else if (db < thrUp && db > -70.0f) gdb = juce::jmin (upMax, (thrUp - db) * 0.5f);
+                    y += band[b] * juce::Decibels::decibelsToGain (gdb);
+                }
+                y = std::tanh (y * makeup * drive) / std::tanh (drive) * 0.85f;     // satura e "crasha" senza superare ~0.85
+                const float wet = juce::jmin (1.0f, amt * 2.5f);
+                ch[c][i] = x * (1.0f - wet) + y * wet;
+            }
+        }
+    }
+
+    // ================= LFO: agganciato a Live (in fase con la griglia quando Live suona)
+    if ((int) lfoBuf.size() < n) lfoBuf.resize ((size_t) n);
+    {
+        const double len = lfoBeats (p.lfoRate);
+        const double step = ppqPerSample > 0.0 ? ppqPerSample / len : 1.0 / (beatSec * sr * len);
+        if (hasPpq) { lfoPhase = std::fmod (ppqAtStart / len, 1.0); if (lfoPhase < 0.0) lfoPhase += 1.0; }
+        for (int i = 0; i < n; ++i)
+        {
+            const float ph = (float) lfoPhase;
+            float v;
+            if (p.lfoShape == 1) v = 1.0f - 4.0f * std::abs (ph - 0.5f);                       // triangolo
+            else if (p.lfoShape == 2) v = std::tanh (8.0f * std::sin (juce::MathConstants<float>::twoPi * ph)); // quadra morbida
+            else v = std::sin (juce::MathConstants<float>::twoPi * ph);
+            lfoBuf[(size_t) i] = v;
+            lfoPhase += step; if (lfoPhase >= 1.0) lfoPhase -= 1.0;
+        }
+    }
+    const bool lfoOnFilter = p.lfoFilter && p.lfoDepth > 0.005f, lfoOnMod = p.lfoMod && p.lfoDepth > 0.005f;
+
     // ================= FILTER: un potenziometro, sinistra passa basso, destra passa alto
     const float k = 1.0f / (0.6f + p.res * 5.0f);
     for (int i = 0; i < n; ++i)
     {
         cutNow += (p.cut - cutNow) * smooth;
-        const float a = std::abs (cutNow);
+        float eff = cutNow;
+        if (lfoOnFilter)
+        {
+            // il cutoff si muove attorno al punto scelto; col filtro a OFF l'LFO apre e chiude un passa basso
+            const float d = p.lfoDepth;
+            if (std::abs (cutNow) < 0.01f) eff = -d * 0.85f * (0.5f + 0.5f * lfoBuf[(size_t) i]);
+            else
+            {
+                const float s = cutNow < 0.0f ? -1.0f : 1.0f;
+                eff = s * juce::jlimit (0.02f, 1.0f, std::abs (cutNow) + d * 0.6f * lfoBuf[(size_t) i]);
+            }
+        }
+        const float a = std::abs (eff);
         if (a < 0.01f) continue;
-        const bool low = cutNow < 0.0f;
+        const bool low = eff < 0.0f;
         const float fc = low ? 18000.0f * std::pow (60.0f / 18000.0f, a) : 20.0f * std::pow (8000.0f / 20.0f, a);
         const float g = std::tan (juce::MathConstants<float>::pi * juce::jmin (fc, srf * 0.45f) / srf);
         const float a1 = 1.0f / (1.0f + g * (g + k)), a2 = g * a1, a3 = g * a2;
@@ -186,7 +266,8 @@ void PadFxChain::process (float* L, float* R, int n, const PadFxParams& p, doubl
                 phLfo += 0.35f / srf; if (phLfo > 1.0f) phLfo -= 1.0f;
                 for (int c = 0; c < 2; ++c)
                 {
-                    const float lfo = 0.5f + 0.5f * std::sin (juce::MathConstants<float>::twoPi * (phLfo + c * 0.25f));
+                    const float lfo = lfoOnMod ? 0.5f + 0.5f * p.lfoDepth * lfoBuf[(size_t) i]
+                                               : 0.5f + 0.5f * std::sin (juce::MathConstants<float>::twoPi * (phLfo + c * 0.25f));
                     const float f = 250.0f * std::pow (10.0f, lfo);
                     const float t = std::tan (juce::MathConstants<float>::pi * f / srf);
                     const float a = (t - 1.0f) / (t + 1.0f);
@@ -202,7 +283,8 @@ void PadFxChain::process (float* L, float* R, int n, const PadFxParams& p, doubl
                 flLfo += 0.18f / srf; if (flLfo > 1.0f) flLfo -= 1.0f;
                 for (int c = 0; c < 2; ++c)
                 {
-                    const float lfo = 0.5f + 0.5f * std::sin (juce::MathConstants<float>::twoPi * (flLfo + c * 0.25f));
+                    const float lfo = lfoOnMod ? 0.5f + 0.5f * p.lfoDepth * lfoBuf[(size_t) i]
+                                               : 0.5f + 0.5f * std::sin (juce::MathConstants<float>::twoPi * (flLfo + c * 0.25f));
                     const double d = (0.0008 + 0.0055 * lfo) * sr;
                     const float y = readLinear (flBuf[c], flW - d);
                     flFb[c] = y * 0.6f * modNow;
