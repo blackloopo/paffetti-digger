@@ -321,17 +321,87 @@ int main (int argc, char** argv)
         waitReady (*proc);
     }
 
-    // ---- SLICE: pad della batteria (1 battuta) in 4 fette, nota C2+2 = terzo colpo
+    // ---- AUTO: inizio spostato di 30 ms per sbaglio, AUTO lo riporta sul colpo
     {
-        proc->setSlices (5, 4);
-        proc->selectedPad = 5;
-        juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, DiggerProcessor::kFirstSliceNote + 2, (juce::uint8) 100), 0);
+        auto d = proc->getPadDefs()[5];
+        auto d2 = d; d2.nudge = 0.030;
+        proc->setPadDef (5, d2);
+        proc->snapToAttack (5);
+        const double nd = proc->getPadDefs()[5].nudge;
+        std::cout << "  AUTO: spostamento trovato " << juce::String (nd * 1000.0, 1) << " ms\n";
+        check (std::abs (nd) < 0.004, "AUTO: il pad torna a partire sul colpo vero");
+        proc->setPadDef (5, d);
+        waitReady (*proc);
+    }
+
+    // ---- SLICE AUTO + KEYS: le fette tagliate sui colpi, la tastiera suona le fette
+    {
+        proc->setSlices (5, DiggerProcessor::kAutoSlices);
+        proc->markDirtyForTest();
+        check (waitReady (*proc), "pad pronti con SLICE AUTO");
+        const auto pts = proc->slicePoints (5);
+        std::cout << "  fette automatiche: "; for (auto x : pts) std::cout << juce::String (x, 3) << " "; std::cout << "\n";
+        bool ok = pts.size() == 5;
+        for (int k = 0; ok && k < 4; ++k) ok = std::abs (pts[(size_t) k] - 0.25f * k) < 0.02f;
+        check (ok, "SLICE AUTO: 4 fette, una per colpo di cassa");
+
+        proc->keysPad.store (5);
+        juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36 + 2, (juce::uint8) 100), 0);
         auto a = run (*proc, ph, sr, 1.0, &on);
         auto os = onsets (a, sr);
-        check (os.size() == 1 && os[0] < 0.005 && rms (a, (int) (0.6 * sr), (int) a.size()) < 0.001f, "SLICE: la fetta suona un colpo solo e si ferma");
-        juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, DiggerProcessor::kFirstSliceNote + 2), 0);
+        check (os.size() == 1 && os[0] < 0.005 && rms (a, (int) (0.6 * sr), (int) a.size()) < 0.001f, "KEYS: la nota D1 suona la terza fetta, un colpo solo");
+        check (proc->padPosition (1) < 0.0f, "KEYS: le note non suonano più i pad interi");
+        juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36 + 2), 0);
         run (*proc, ph, sr, 0.1, &off);
+
+        // fetta al contrario
+        proc->setSliceParam (5, 0, DiggerProcessor::slReverse, 1.0f);
+        juce::MidiBuffer on0; on0.addEvent (juce::MidiMessage::noteOn (1, 36, (juce::uint8) 100), 0);
+        auto rv = run (*proc, ph, sr, 0.6, &on0);
+        const float early = rms (rv, 0, (int) (0.05 * sr)), late = rms (rv, (int) (0.40 * sr), (int) (0.47 * sr));
+        check (late > early * 3.0f, "REV: la fetta suona al contrario (il colpo arriva in fondo)");
+        juce::MidiBuffer off0; off0.addEvent (juce::MidiMessage::noteOff (1, 36), 0);
+        run (*proc, ph, sr, 0.1, &off0);
+        proc->setSliceParam (5, 0, DiggerProcessor::slReverse, 0.0f);
+        proc->keysPad.store (-1);
         proc->setSlices (5, 0);
+    }
+
+    // ---- pitch di una fetta: più alta ma stessa durata (sempre a tempo)
+    {
+        proc->setSlices (1, 4);
+        proc->setSliceParam (1, 0, DiggerProcessor::slPitch, 12.0f);
+        check (waitReady (*proc), "fetta intonata preparata");
+        proc->keysPad.store (1);
+        juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36, (juce::uint8) 100), 0);
+        auto a = run (*proc, ph, sr, 0.6, &on);
+        const double hz = zeroCrossHz (a, sr, (int) (0.02 * sr), (int) (0.4 * sr));
+        int last = 0; for (int i = 0; i < (int) a.size(); ++i) if (std::abs (a[(size_t) i]) > 0.01f) last = i;
+        const double len = last / sr, want = 60.0 / 124.0;
+        std::cout << "  fetta +12: " << juce::String (hz, 1) << " Hz, durata " << juce::String (len, 3) << " s (un battito = " << juce::String (want, 3) << ")\n";
+        check (std::abs (hz - 880.0) < 15.0 && std::abs (len - want) < 0.02, "PITCH DELLA FETTA: +12 = 880 Hz e la durata non cambia");
+        juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36), 0);
+        run (*proc, ph, sr, 0.1, &off);
+        proc->keysPad.store (-1);
+        proc->setSliceParam (1, 0, DiggerProcessor::slPitch, 0.0f);
+        proc->setSlices (1, 0);
+    }
+
+    // ---- pitch del solo pad 2 (voce) a +7: gli altri restano com'erano
+    {
+        auto d = proc->getPadDefs()[1];
+        auto d2 = d; d2.pitch = 7;
+        proc->setPadDef (1, d2);
+        check (waitReady (*proc), "pad 2 intonato");
+        juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36 + 1, (juce::uint8) 100), 0);
+        auto a = run (*proc, ph, sr, 1.0, &on);
+        const double hz = zeroCrossHz (a, sr, (int) (0.3 * sr), (int) (0.8 * sr));
+        juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36 + 1), 0);
+        run (*proc, ph, sr, 0.2, &off);
+        std::cout << "  pad 2 a +7: " << juce::String (hz, 1) << " Hz (atteso 659)\n";
+        check (std::abs (hz - 659.3) < 10.0, "PAD PITCH: solo il pad 2 sale di 7 semitoni");
+        proc->setPadDef (1, d);
+        waitReady (*proc);
     }
 
     // ---- ATTACK lento e VOLUME
@@ -363,6 +433,52 @@ int main (int argc, char** argv)
         auto mid = proc->writePadMidi (5), seq = proc->writePatternMidi();
         juce::MidiFile mf; juce::FileInputStream is (seq);
         check (mid.existsAsFile() && seq.existsAsFile() && mf.readFrom (is) && mf.getTrack (0)->getNumEvents() >= 10, "MIDI del pad e della sequenza scritti");
+    }
+
+    // ---- disco suonabile subito (solo brano intero), poi arrivano gli stem
+    {
+        auto f = engine.getChildFile ("render").getChildFile ("disco_veloce");
+        f.deleteRecursively();
+        makeRecord (f, "Theo Parrish - Prova Veloce", 124.0, 0.05, true, true);
+        // il motore scrive prima mix.wav e un info.json con solo_mix
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        juce::AudioBuffer<float> mixb;
+        {
+            juce::AudioBuffer<float> acc;
+            for (auto* n : { "drums.wav", "bass.wav", "vocals.wav", "other.wav" })
+            {
+                std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (f.getChildFile (n)));
+                juce::AudioBuffer<float> b ((int) r->numChannels, (int) r->lengthInSamples);
+                r->read (&b, 0, (int) r->lengthInSamples, 0, true, true);
+                if (acc.getNumSamples() == 0) { acc.setSize (2, b.getNumSamples()); acc.clear(); }
+                for (int c = 0; c < 2; ++c) acc.addFrom (c, 0, b, c, 0, b.getNumSamples());
+            }
+            mixb = acc;
+        }
+        auto stemsDir = outDir.getChildFile ("stems_da_parte"); stemsDir.deleteRecursively(); stemsDir.createDirectory();
+        for (auto* n : { "drums.wav", "bass.wav", "vocals.wav", "other.wav", "info.json" }) f.getChildFile (n).moveFileTo (stemsDir.getChildFile (n));
+        writeWav (f.getChildFile ("mix.wav"), mixb, 44100.0);
+        auto info = juce::JSON::parse (stemsDir.getChildFile ("info.json"));
+        info.getDynamicObject()->setProperty ("solo_mix", true);
+        f.getChildFile ("info.json").replaceWithText (juce::JSON::toString (info));
+        proc->openRecord (f);
+        check (waitReady (*proc, 20000) || proc->getRecord() != nullptr, "disco col solo brano intero aperto");
+        check (proc->getRecord() != nullptr && proc->getRecord()->mixOnly, "si suona subito col brano intero (stem in arrivo)");
+        juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36, (juce::uint8) 100), 0);
+        auto a = run (*proc, ph, sr, 0.5, &on);
+        check (rms (a, 0, (int) a.size()) > 0.02f, "il pad suona il brano intero");
+        juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36), 0);
+        run (*proc, ph, sr, 0.1, &off);
+        // arrivano gli stem
+        juce::Thread::sleep (1100);
+        for (auto* n : { "drums.wav", "bass.wav", "vocals.wav", "other.wav" }) stemsDir.getChildFile (n).copyFileTo (f.getChildFile (n));
+        stemsDir.getChildFile ("info.json").copyFileTo (f.getChildFile ("info.json"));
+        f.getChildFile ("mix.wav").deleteFile();
+        const auto t0 = juce::Time::getMillisecondCounter();
+        while (juce::Time::getMillisecondCounter() - t0 < 10000 && (proc->getRecord() == nullptr || proc->getRecord()->mixOnly)) waitReady (*proc, 500);
+        check (proc->getRecord() != nullptr && ! proc->getRecord()->mixOnly && ! proc->getRecord()->stemEmpty[stem::drums], "gli stem arrivati entrano da soli nel disco aperto");
+        proc->previousRecord();
+        waitReady (*proc);
     }
 
     // ---- fotografie dell'interfaccia
@@ -427,6 +543,11 @@ int main (int argc, char** argv)
             ed->setSize (DiggerPanel::W, DiggerPanel::H);
             proc->selectedPad = 5;
             proc->setSlices (2, 8);
+            proc->setSlices (5, DiggerProcessor::kAutoSlices);
+            proc->selSlice[5].store (2);
+            proc->keysPad.store (5);
+            proc->setStepSlice (5, 0, 0);
+            proc->setStepSlice (5, 4, 2);
             proc->nudgePad (0, 0.012);
             waitReady (*proc);
             snapshot (*ed, outDir.getChildFile ("ui_hold.png"));
@@ -443,7 +564,7 @@ int main (int argc, char** argv)
         const bool loaded = waitReady (*p2);
         check (loaded && p2->getRecord()->folder == proc->getRecord()->folder, "riaprendo il progetto torna lo stesso disco");
         check (p2->isHeld (5) && p2->getPadRecord (5) != nullptr && p2->getPadRecord (5)->folder == rec->folder, "e il pad tenuto torna col suo disco");
-        check (p2->getSlices (2) == 8 && std::abs (p2->getPadDefs()[0].nudge - 0.012) < 0.0001, "e tornano fette e spostamenti");
+        check (p2->getSlices (2) == 8 && std::abs (p2->getPadDefs()[0].nudge - proc->getPadDefs()[0].nudge) < 0.0001 && p2->keysPad.load() == 5 && p2->getStepSlice (5, 4) == 2, "e tornano fette e spostamenti");
         check (p2->getStep (5, 7) && p2->getStep (7, 10) && p2->getStep (5, 28), "e tornano i passi del sequencer");
     }
 

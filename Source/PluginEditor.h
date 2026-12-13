@@ -50,7 +50,7 @@ public:
     void mouseUp (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override;
 
-    static constexpr int W = 1000, H = 1054;
+    static constexpr int W = 1000, H = 1100;
     std::function<void (float)> onScale;        // il menu delle impostazioni cambia la grandezza della finestra
     bool pickMode = false;                      // PICK: clic sulla forma d'onda grande = nuovo inizio del pad scelto
 
@@ -85,7 +85,7 @@ private:
     R rLcd() const          { return { 18, 78, 372, 150 }; }
     R rPrev() const         { return { 32, 182, 44, 36 }; }
     R rNextSmall() const    { return { 82, 182, 44, 36 }; }
-    R rKeep() const         { return { 132, 182, 244, 36 }; }
+    R rKeep() const         { return { 132, 182, 118, 36 }; }
     R rTempo() const        { return { 402, 78, 210, 150 }; }
     R rBpmMinus() const     { return { 524, 90, 36, 34 }; }
     R rBpmPlus() const      { return { 564, 90, 36, 34 }; }
@@ -112,17 +112,36 @@ private:
     R rToneSlider() const   { return { 702, 707, 226, 26 }; }
     R rPadHold (int i) const    { auto r = rPad (i); return { r.getX() + 30, r.getY() + 5, 44, 16 }; }
 
-    // riga di modifica del pad scelto
-    static constexpr int dy = 78;                   // tutto quello che sta sotto scende di una riga
-    R rEdit() const         { return { 18, 758, 964, 68 }; }
-    R rNudge (int i) const  { static const int xs[4] = { 110, 148, 296, 334 }; return { xs[i], 784, 36, 32 }; }
-    R rNudgeText() const    { return { 186, 784, 108, 32 }; }
-    R rHalf() const         { return { 382, 784, 42, 32 }; }
-    R rDouble() const       { return { 428, 784, 42, 32 }; }
-    R rSlice() const        { return { 480, 784, 96, 32 }; }
-    R rHold() const         { return { 586, 784, 84, 32 }; }
-    R rEnv (int k) const    { return { 682 + k * 60, 766, 56, 54 }; }
+    // riga di modifica del pad scelto (due righe)
+    static constexpr int dy = 124;                  // tutto quello che sta sotto scende
+    R rEdit() const         { return { 18, 758, 964, 114 }; }
+    R rNudge (int i) const  { static const int xs[4] = { 110, 146, 274, 310 }; return { xs[i], 784, 34, 32 }; }
+    R rNudgeText() const    { return { 182, 784, 90, 32 }; }
+    R rAuto() const         { return { 350, 784, 50, 32 }; }
+    R rHalf() const         { return { 410, 784, 40, 32 }; }
+    R rDouble() const       { return { 454, 784, 40, 32 }; }
+    R rPadPitchMinus() const{ return { 504, 784, 28, 32 }; }
+    R rPadPitchText() const { return { 534, 784, 48, 32 }; }
+    R rPadPitchPlus() const { return { 584, 784, 28, 32 }; }
+    R rPadTape() const      { return { 618, 784, 58, 32 }; }
+    R rEnv (int k) const    { return { 686 + k * 59, 766, 55, 54 }; }
     R rEnvSlider (int k) const { auto r = rEnv (k); return { r.getX(), r.getBottom() - 22, r.getWidth(), 20 }; }
+    // seconda riga: le fette
+    R rSlice() const        { return { 110, 830, 88, 32 }; }
+    R rKeys() const         { return { 204, 830, 74, 32 }; }
+    R rSlPrev() const       { return { 290, 830, 28, 32 }; }
+    R rSlText() const       { return { 320, 830, 86, 32 }; }
+    R rSlNext() const       { return { 408, 830, 28, 32 }; }
+    R rSlPitchMinus() const { return { 446, 830, 26, 32 }; }
+    R rSlPitchText() const  { return { 474, 830, 56, 32 }; }
+    R rSlPitchPlus() const  { return { 532, 830, 26, 32 }; }
+    R rSlVolMinus() const   { return { 568, 830, 26, 32 }; }
+    R rSlVolText() const    { return { 596, 830, 60, 32 }; }
+    R rSlVolPlus() const    { return { 658, 830, 26, 32 }; }
+    R rSlRev() const        { return { 694, 830, 70, 32 }; }
+    R rHold() const         { return { 774, 830, 76, 32 }; }
+    R rSlWav() const        { return { 860, 830, 110, 32 }; }
+    R rLoad() const         { return { 256, 182, 120, 36 }; }
 
     R rBack() const         { return { 18, 760 + dy, 160, 56 }; }
     R rNext() const         { return { 186, 760 + dy, 548, 56 }; }
@@ -155,10 +174,11 @@ private:
     juce::String padLengthText (int beats) const;
 
     DiggerProcessor& proc;
-    enum class Drag { none, fader, envFader, pad, slice, wav, midi, seqMidi, overview };
+    enum class Drag { none, fader, envFader, pad, slice, wav, midi, seqMidi, overview, sliceWav };
     int dragSlice = -1, dragEnv = -1;
     void moveStartTo (int x, bool snap);
     void showCrateInfo();
+    void chooseFile();
     int sliceAt (int pad, juce::Point<int>) const;
     Drag drag = Drag::none;
     int dragPad = -1;

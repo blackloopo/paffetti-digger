@@ -57,6 +57,7 @@ void Crate::loadState()
         if (auto* a = v.getProperty ("seen", juce::var()).getArray()) for (auto& s : *a) seen.add (s.toString());
         if (auto* a = v.getProperty ("kept", juce::var()).getArray()) for (auto& s : *a) kept.add (s.toString());
         autoDig.store ((bool) v.getProperty ("autoDig", true));
+        fast.store ((bool) v.getProperty ("fast", false));
     }
 }
 
@@ -72,6 +73,7 @@ void Crate::saveState() const
         o->setProperty ("seen", s);
         o->setProperty ("kept", k);
         o->setProperty ("autoDig", autoDig.load());
+        o->setProperty ("fast", fast.load());
     }
     auto f = stateFile();
     f.getParentDirectory().createDirectory();
@@ -130,7 +132,7 @@ void Crate::rescan()
     auto r = renderFolder();
     if (r.isDirectory())
         for (auto& d : r.findChildFiles (juce::File::findDirectories, false))
-            if (d.getChildFile ("info.json").existsAsFile()) found.add (d);
+            if (d.getChildFile ("info.json").existsAsFile() && ! d.getFileName().endsWith (".parziale")) found.add (d);
     std::sort (found.begin(), found.end(), [] (const juce::File& a, const juce::File& b)
     {
         return a.getChildFile ("info.json").getLastModificationTime() < b.getChildFile ("info.json").getLastModificationTime();
@@ -208,6 +210,14 @@ juce::Array<juce::File> Crate::keptRecords() const
     return out;
 }
 
+void Crate::setFast (bool b)                    { fast.store (b); saveState(); notifyChange(); }
+
+void Crate::requestFile (const juce::File& f, const juce::String& name)
+{
+    { const juce::ScopedLock sl (lock); pendingFile = f; pendingName = name; }
+    notify();
+}
+
 void Crate::setAutoDig (bool b)                 { autoDig.store (b); saveState(); notify(); }
 void Crate::setFilters (const DigFilters& f)    { const juce::ScopedLock sl (lock); filters = f; }
 juce::String Crate::lastMessage() const         { const juce::ScopedLock sl (lock); return message; }
@@ -222,42 +232,62 @@ double Crate::digProgress() const
 
 void Crate::run()
 {
+    // avanzi di lavori interrotti
+    for (auto& d : renderFolder().findChildFiles (juce::File::findDirectories, false, "*.parziale")) d.deleteRecursively();
+
     while (! threadShouldExit())
     {
-        wait (2500);
-        if (threadShouldExit()) break;
-        if (! autoDig.load() || ! engineLooksValid() || numReady() >= kReadyTarget) continue;
+        juce::File userFile; juce::String userName;
+        { const juce::ScopedLock sl (lock); userFile = pendingFile; userName = pendingName; pendingFile = juce::File(); }
+        const bool isUser = userFile != juce::File();
+        if (! isUser)
+        {
+            wait (2500);
+            if (threadShouldExit()) break;
+            { const juce::ScopedLock sl (lock); if (pendingFile != juce::File()) continue; }
+            if (! autoDig.load() || ! engineLooksValid() || numReady() >= kReadyTarget) continue;
+        }
+        if (! engineLooksValid()) continue;
 
-        // ---- un disco alla volta: lancia il motore e aspetta che finisca
         auto e = getEngineFolder();
         DigFilters f;
         { const juce::ScopedLock sl (lock); f = filters; }
         juce::StringArray cmd;
         cmd.add (e.getChildFile ("venv").getChildFile ("bin").getChildFile ("python").getFullPathName());
         cmd.add (e.getChildFile ("motore.py").getFullPathName());
-        cmd.add ("--random");
         cmd.add ("--out"); cmd.add (e.getFullPathName());
+        if (fast.load()) cmd.add ("--fast");
+        if (isUser)
         {
-            // il catalogo dello scanner: il percorso è scritto in catalogo_path.txt, accanto al motore
-            const auto cat = e.getChildFile ("catalogo_path.txt").loadFileAsString().trim();
-            if (cat.isNotEmpty() && juce::File::isAbsolutePath (cat) && juce::File (cat).existsAsFile()) { cmd.add ("--catalogo"); cmd.add (cat); }
+            cmd.add ("--file"); cmd.add (userFile.getFullPathName());
+            cmd.add ("--veloce");
+            cmd.add ("--cartella"); cmd.add (userName);
         }
-        if (f.useBpm && f.bpm > 40.0)
+        else
         {
-            cmd.add ("--bpm");
-            cmd.add (juce::String (f.bpm - f.bpmRange, 1));
-            cmd.add (juce::String (f.bpm + f.bpmRange, 1));
+            cmd.add ("--random");
+            {
+                // il catalogo dello scanner, se c'è (il motore funziona anche senza)
+                const auto cat = e.getChildFile ("catalogo_path.txt").loadFileAsString().trim();
+                if (cat.isNotEmpty() && juce::File::isAbsolutePath (cat) && juce::File (cat).existsAsFile()) { cmd.add ("--catalogo"); cmd.add (cat); }
+            }
+            if (f.useBpm && f.bpm > 40.0)
+            {
+                cmd.add ("--bpm");
+                cmd.add (juce::String (f.bpm - f.bpmRange, 1));
+                cmd.add (juce::String (f.bpm + f.bpmRange, 1));
+            }
+            if (f.camelot.isNotEmpty()) { cmd.add ("--camelot"); cmd.add (f.camelot); }
+            if (f.source.isNotEmpty())  { cmd.add ("--contiene"); cmd.add (f.source); }
+            if (f.era.isNotEmpty())     { cmd.add ("--anno"); cmd.add (f.era); }
         }
-        if (f.camelot.isNotEmpty()) { cmd.add ("--camelot"); cmd.add (f.camelot); }
-        if (f.source.isNotEmpty())  { cmd.add ("--contiene"); cmd.add (f.source); }
-        if (f.era.isNotEmpty())     { cmd.add ("--anno"); cmd.add (f.era); }
 
         // sul T7 (exFAT) macOS crea file nascosti "._qualcosa" accanto ai file veri: dentro il venv di Python
         // fanno fallire l'avvio (site.py li legge come .pth). Si tolgono prima di ogni lancio.
-        for (auto& f : e.getChildFile ("venv").findChildFiles (juce::File::findFiles, true, "._*"))
-            f.deleteFile();
-        for (auto& f : e.findChildFiles (juce::File::findFiles, false, "._*"))
-            f.deleteFile();
+        for (auto& x : e.getChildFile ("venv").findChildFiles (juce::File::findFiles, true, "._*"))
+            x.deleteFile();
+        for (auto& x : e.findChildFiles (juce::File::findFiles, false, "._*"))
+            x.deleteFile();
 
         juce::ChildProcess proc;
         if (! proc.start (cmd, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr))
@@ -268,23 +298,39 @@ void Crate::run()
             continue;
         }
         digging.store (true);
+        yours.store (isUser);
         digStartMs.store (juce::Time::getMillisecondCounterHiRes());
         notifyChange();
 
         juce::String output;
+        bool interrupted = false;
         while (proc.isRunning() && ! threadShouldExit())
         {
             char buf[512];
             const int n = proc.readProcessOutput (buf, sizeof (buf) - 1);
             if (n > 0) { buf[n] = 0; output += juce::String::fromUTF8 (buf, n); }
             else wait (300);
+            if (! isUser)
+            {
+                // hai scelto un disco con LOAD: quello in sottofondo si ferma, il tuo passa davanti
+                const juce::ScopedLock sl (lock);
+                if (pendingFile != juce::File()) { interrupted = true; break; }
+            }
         }
-        if (threadShouldExit()) { proc.kill(); break; }
+        if (threadShouldExit() || interrupted)
+        {
+            proc.kill();
+            digging.store (false); yours.store (false);
+            for (auto& d : renderFolder().findChildFiles (juce::File::findDirectories, false, "*.parziale")) d.deleteRecursively();
+            notifyChange();
+            if (threadShouldExit()) break;
+            continue;
+        }
         output += proc.readAllProcessOutput();
         const auto code = proc.getExitCode();
         const double took = (juce::Time::getMillisecondCounterHiRes() - digStartMs.load()) / 1000.0;
-        digging.store (false);
-        if (code == 0 && took > 20.0) expectedSec.store (0.5 * expectedSec.load() + 0.5 * took);
+        digging.store (false); yours.store (false);
+        if (code == 0 && took > 10.0 && ! isUser) expectedSec.store (0.5 * expectedSec.load() + 0.5 * took);
         {
             const juce::ScopedLock sl (lock);
             if (code == 0) { message = {}; errorDetail = {}; }
@@ -299,6 +345,6 @@ void Crate::run()
             }
         }
         rescan();
-        if (code != 0) wait (20000);      // se il motore dà errore non si insiste a raffica
+        if (code != 0 && ! isUser) wait (20000);      // se il motore dà errore non si insiste a raffica
     }
 }

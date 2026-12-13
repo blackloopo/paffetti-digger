@@ -20,6 +20,8 @@ struct PadDef
     int startBeat = 0;         // da quale battito della griglia parte
     int numBeats = 4;          // quanto dura, in battiti (4 = una battuta)
     double nudge = 0.0;        // spostamento fine dell'inizio, in secondi (+ = più tardi)
+    int pitch = 0;             // intonazione di questo pad (semitoni), in aggiunta al PITCH generale
+    bool tape = false;         // TAPE solo per questo pad: il pitch cambia anche la velocità
 };
 
 constexpr int kNumPads = 8;
@@ -36,6 +38,10 @@ struct Record
 
     std::vector<double> beats;                 // secondi dentro la finestra, griglia regolare
     juce::AudioBuffer<float> stems[stem::count];
+    bool mixOnly = false;                      // il motore non ha ancora separato gli stem: c'è solo il brano intero
+    juce::AudioBuffer<float> mix;              // il brano intero (solo quando mixOnly)
+    juce::Time infoTime;                       // quando è stato scritto info.json (per accorgersi degli stem arrivati)
+    bool hasStemFilesOnDisk() const;
     bool stemEmpty[stem::count] { false, false, false, false };
     std::array<PadDef, kNumPads> pads;         // i loop proposti dal motore (o quelli di riserva)
     std::vector<float> overview;               // picchi per la forma d'onda grande

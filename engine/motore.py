@@ -15,13 +15,17 @@ Dalla versione 3 il catalogo dello scanner non è più necessario: se manca, il 
 direttamente dalle cartelle della musica (PROMOS! e HYPE sui dischi collegati, oppure quelle
 scritte una per riga in sorgenti.txt accanto al motore) e misura da solo BPM e tonalità.
 
+Dalla versione 4: la separazione usa tutti i core e, se va, la scheda grafica del Mac (MPS);
+--veloce scrive subito il disco col brano intero (suonabile in pochi secondi) e poi aggiunge gli stem;
+--fast usa un modello solo (htdemucs) invece dei quattro di htdemucs_ft: circa 4 volte più veloce.
+
 Uso (lo lancia il plugin, ma gira anche da solo):
   python motore.py --random
   python motore.py --random --bpm 118 130 --camelot 8A --contiene "PROMOS!" --anno 2021
   python motore.py --file "/percorso/disco.wav"
   python motore.py --autotest
 """
-PD_MOTORE_VERSIONE = 3
+PD_MOTORE_VERSIONE = 4
 
 import os, sys, json, time, random, argparse, sqlite3, tempfile, shutil, subprocess, warnings
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMBA_NUM_THREADS"):
@@ -256,15 +260,40 @@ def carica_finestra(percorso, inizio, durata):
     return np.ascontiguousarray(y, dtype=np.float32)
 
 
-def separa_demucs(wav_in, out_dir):
-    cmd = [sys.executable, "-m", "demucs", "-n", MODELLO, "-d", "cpu", "--out", out_dir, wav_in]
-    p = subprocess.run(cmd, capture_output=True, text=True)
-    if p.returncode != 0:
-        coda = (p.stderr or p.stdout or "").strip().splitlines()[-3:]
-        raise Errore("Demucs failed: " + " | ".join(coda))
-    base = os.path.splitext(os.path.basename(wav_in))[0]
-    cartella = os.path.join(out_dir, MODELLO, base)
-    return {s: os.path.join(cartella, s + ".wav") for s in STEM if os.path.exists(os.path.join(cartella, s + ".wav"))}
+def separa_demucs(wav_in, out_dir, modello=MODELLO):
+    """Separa in 4 stem. Prova la scheda grafica (MPS); se non va, usa tutti i core del processore.
+    Il dispositivo che funziona viene ricordato in dispositivo.txt."""
+    env = dict(os.environ)
+    core = str(os.cpu_count() or 8)
+    for v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMBA_NUM_THREADS"):
+        env[v] = core                       # la separazione deve usare tutti i core (prima ne usava uno solo)
+    env["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
+    memo = os.path.join(QUI, "dispositivo.txt")
+    try:
+        with open(memo) as fp:
+            prima = fp.read().strip()
+    except OSError:
+        prima = ""
+    dispositivi = ["cpu"] if prima == "cpu" else (["mps", "cpu"] if sys.platform == "darwin" else ["cpu"])
+    errore = ""
+    for d in dispositivi:
+        cmd = [sys.executable, "-m", "demucs", "-n", modello, "-d", d, "-j", "1", "--out", out_dir, wav_in]
+        t = time.time()
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        base = os.path.splitext(os.path.basename(wav_in))[0]
+        cartella = os.path.join(out_dir, modello, base)
+        out = {s: os.path.join(cartella, s + ".wav") for s in STEM if os.path.exists(os.path.join(cartella, s + ".wav"))}
+        if p.returncode == 0 and len(out) == 4:
+            try:
+                with open(memo, "w") as fp:
+                    fp.write(d)
+            except OSError:
+                pass
+            print(f"  stems on {d} in {time.time() - t:.0f}s", flush=True)
+            return out
+        errore = " | ".join((p.stderr or p.stdout or "").strip().splitlines()[-3:])
+        print(f"  separation on {d} failed, trying the next way", flush=True)
+    raise Errore("Demucs failed: " + errore)
 
 
 # =========================================================================== griglia
@@ -274,7 +303,7 @@ def normalizza_tempo(t):
     return t
 
 
-def griglia(colpi, armonia, sr, bpm_catalogo=None):
+def griglia(colpi, armonia, sr, bpm_catalogo=None, primo_battito=None):
     """Battiti regolari dentro la finestra, con tempo e fase precisi.
     colpi: audio da cui leggere i colpi (lo stem della batteria, se c'è); armonia: audio per capire dove inizia la battuta.
     Il primo battito restituito è (per quanto si può stimare) l'inizio di una battuta."""
@@ -298,17 +327,22 @@ def griglia(colpi, armonia, sr, bpm_catalogo=None):
 
     # 1) periodo e fase che fanno cadere più colpi sulla griglia
     dur = len(colpi) / sr
-    best = (-1, guess, 0.0)
-    for bpm in np.arange(guess - 2.0, guess + 2.0001, 0.02):
-        per = 60.0 / bpm
-        k = np.arange(0, int(dur / per) - 1)
-        for f in np.arange(0, per, 0.004):
-            pos = ((f + k * per) * fps).astype(int)
-            pos = pos[pos < n]
-            sc = env[pos].sum() / max(1, len(pos))
-            if sc > best[0]:
-                best = (sc, bpm, f)
-    _, bpm, fase = best
+    def cerca(bpms, fasi_di):
+        migliore = (-1, guess, 0.0)
+        for bpm in bpms:
+            per = 60.0 / bpm
+            k = np.arange(0, int(dur / per) - 1)
+            fasi = fasi_di(per)
+            pos = ((fasi[:, None] + k[None, :] * per) * fps).astype(int)       # tutte le fasi insieme
+            pos = np.minimum(pos, n - 1)
+            sc = env[pos].mean(axis=1)
+            i = int(np.argmax(sc))
+            if sc[i] > migliore[0]:
+                migliore = (float(sc[i]), float(bpm), float(fasi[i]))
+        return migliore
+    # prima grossa, poi fine attorno al migliore
+    _, b0, f0 = cerca(np.arange(guess - 2.0, guess + 2.0001, 0.1), lambda per: np.arange(0, per, 0.008))
+    _, bpm, fase = cerca(np.arange(b0 - 0.12, b0 + 0.1201, 0.01), lambda per: (np.arange(f0 - 0.012, f0 + 0.0121, 0.002)) % per)
     per = 60.0 / bpm
 
     # 2) rifinitura al millisecondo sull'attacco vero dei colpi (inviluppo a 2 ms, non a finestre lunghe)
@@ -339,6 +373,9 @@ def griglia(colpi, armonia, sr, bpm_catalogo=None):
     forza = env[(beats[:m] * fps).astype(int).clip(0, n - 1)]
     punteggi = [cambio[k:m:4].mean() / (cambio[:m].mean() + 1e-9) + 0.2 * forza[k::4].mean() / (forza.mean() + 1e-9) for k in range(4)]
     k = int(np.argmax(punteggi))
+    if primo_battito is not None:
+        # la prima griglia (fatta sul brano intero) ha già deciso dove inizia la battuta: si resta lì
+        k = int(np.argmin(np.abs(beats[:4] - primo_battito))) if len(beats) >= 4 else 0
     beats = beats[k:]
     return float(bpm), [round(float(x), 5) for x in beats]
 
@@ -399,7 +436,25 @@ def proponi_pad(stems, beats, sr):
 
 
 # =========================================================================== rendi
-def rendi(disco, out_base, verbose=True):
+def pad_veloci(beats):
+    """Pad per il disco suonabile subito (ancora senza stem): tutti FULL, lunghezze e punti diversi."""
+    nbar = max(1, (len(beats) - 1) // 4)
+    piano = [(0, 4), (0, 1), (1, 1), (2, 1), (2, 2), (4, 2), (5, 1), (6, 1)]
+    out = []
+    for b, l in piano:
+        l = min(l, nbar); b = min(b, max(0, nbar - l))
+        out.append({"stem": "full", "start": b * 4, "beats": l * 4})
+    return out
+
+
+def scrivi_json(percorso, dati):
+    tmp = percorso + ".tmp"
+    with open(tmp, "w") as fp:
+        json.dump(dati, fp, indent=1)
+    os.replace(tmp, percorso)              # il plugin non legge mai un info.json scritto a metà
+
+
+def rendi(disco, out_base, verbose=True, veloce=False, fast=False, cartella=None):
     import numpy as np, soundfile as sf, librosa
     t0 = time.time()
     dur = float(disco.get("durata") or 0) or librosa.get_duration(path=disco["percorso"])
@@ -410,41 +465,62 @@ def rendi(disco, out_base, verbose=True):
     else:
         inizio = random.uniform(0.22, 0.58) * (dur - FINESTRA_SEC)
     nome = disco["nome"]
-    dest = os.path.join(out_base, "render", nome_cartella(nome))
+    dest = os.path.join(out_base, "render", cartella or nome_cartella(nome))
     tmp = tempfile.mkdtemp(prefix="digmot_")
     lavoro = dest + ".parziale"
+    modello = "htdemucs" if fast else MODELLO
+    r = lambda x: librosa.resample(x, orig_sr=SR, target_sr=22050)
+    base = {"versione_motore": PD_MOTORE_VERSIONE, "nome": nome, "percorso": disco["percorso"],
+            "bpm_catalogo": disco.get("bpm"), "camelot": disco.get("camelot"),
+            "inizio": round(inizio, 3), "durata_brano": round(dur, 2), "modello": modello}
     try:
         y = carica_finestra(disco["percorso"], inizio, FINESTRA_SEC)
+        mono = librosa.to_mono(y)
         mix_wav = os.path.join(tmp, "mix.wav")
         sf.write(mix_wav, y.T, SR)
-        if verbose: print(f"  window {inizio:.1f}s, separating stems...", flush=True)
-        stem_f = separa_demucs(mix_wav, tmp)
-        if len(stem_f) < 4:
-            raise Errore("Demucs produced only: " + ", ".join(stem_f))
+        if base["camelot"] is None:
+            base["camelot"] = tonalita(r(mono), 22050)
 
+        primo = None
+        if veloce:
+            # ---- subito: il brano intero, a tempo, suonabile mentre si separano gli stem
+            bpm0, beats0 = griglia(r(mono), r(mono), 22050, disco.get("bpm"))
+            primo = beats0[0] if beats0 else None
+            shutil.rmtree(dest, ignore_errors=True)
+            os.makedirs(dest, exist_ok=True)
+            shutil.copy(mix_wav, os.path.join(dest, "mix.wav"))
+            scrivi_json(os.path.join(dest, "info.json"), dict(base, bpm=round(bpm0, 3), beats=beats0, pads=pad_veloci(beats0),
+                                                              solo_mix=True, secondi=round(time.time() - t0, 1)))
+            print(f"  PLAYABLE in {time.time() - t0:.1f}s, now separating the stems...", flush=True)
+
+        if verbose: print(f"  window {inizio:.1f}s, separating stems ({modello})...", flush=True)
+        stem_f = separa_demucs(mix_wav, tmp, modello)
         stems_mono = {s: librosa.to_mono(sf.read(f, dtype="float32")[0].T) for s, f in stem_f.items()}
-        mono = librosa.to_mono(y)
         tamburi = stems_mono.get("drums")
         if tamburi is None or float(np.sqrt(np.mean(tamburi ** 2))) < float(np.sqrt(np.mean(mono ** 2))) * 0.08:
             tamburi = mono                                   # niente batteria: si ascolta tutto il mix
         armonia = stems_mono.get("other", mono) + stems_mono.get("bass", 0 * mono)
-        r = lambda x: librosa.resample(x, orig_sr=SR, target_sr=22050)
-        bpm, beats = griglia(r(tamburi), r(armonia), 22050, disco.get("bpm"))
+        bpm, beats = griglia(r(tamburi), r(armonia), 22050, disco.get("bpm"), primo)
         pad, vivi = proponi_pad(stems_mono, beats, SR)
+        info = dict(base, bpm=round(bpm, 3), beats=beats, pads=pad, stem_presenti=vivi, secondi=round(time.time() - t0, 1))
 
-        shutil.rmtree(lavoro, ignore_errors=True)
-        os.makedirs(lavoro, exist_ok=True)
-        for s, f in stem_f.items():
-            shutil.copy(f, os.path.join(lavoro, s + ".wav"))
-        info = {"versione_motore": PD_MOTORE_VERSIONE, "nome": nome, "percorso": disco["percorso"],
-                "bpm": round(bpm, 3), "bpm_catalogo": disco.get("bpm"), "camelot": disco.get("camelot"),
-                "inizio": round(inizio, 3), "durata_brano": round(dur, 2), "beats": beats, "pads": pad,
-                "stem_presenti": vivi, "secondi": round(time.time() - t0, 1)}
-        with open(os.path.join(lavoro, "info.json"), "w") as fp:
-            json.dump(info, fp, indent=1)
-        # la cartella compare col suo nome solo quando è completa: il plugin non vede mai un disco a metà
-        shutil.rmtree(dest, ignore_errors=True)
-        os.rename(lavoro, dest)
+        if veloce and os.path.isdir(dest):
+            # ---- gli stem si aggiungono al disco già aperto: prima i file, poi info.json
+            for s, f in stem_f.items():
+                shutil.copy(f, os.path.join(dest, s + ".wav.tmp"))
+                os.replace(os.path.join(dest, s + ".wav.tmp"), os.path.join(dest, s + ".wav"))
+            scrivi_json(os.path.join(dest, "info.json"), info)
+            try: os.remove(os.path.join(dest, "mix.wav"))
+            except OSError: pass
+        else:
+            shutil.rmtree(lavoro, ignore_errors=True)
+            os.makedirs(lavoro, exist_ok=True)
+            for s, f in stem_f.items():
+                shutil.copy(f, os.path.join(lavoro, s + ".wav"))
+            scrivi_json(os.path.join(lavoro, "info.json"), info)
+            # la cartella compare col suo nome solo quando è completa: il plugin non vede mai un disco a metà
+            shutil.rmtree(dest, ignore_errors=True)
+            os.rename(lavoro, dest)
         if verbose:
             print(f"  DONE in {info['secondi']}s - {bpm:.2f} BPM - {len(beats)} beats - {dest}", flush=True)
         return info
@@ -481,12 +557,17 @@ def main():
     ap.add_argument("--catalogo")
     ap.add_argument("--out", default=QUI)
     ap.add_argument("--autotest", action="store_true")
+    ap.add_argument("--veloce", action="store_true", help="scrive subito il disco col brano intero, poi gli stem")
+    ap.add_argument("--fast", action="store_true", help="modello più veloce (htdemucs), un po' meno pulito")
+    ap.add_argument("--cartella", help="nome della cartella in render/ (lo sceglie il plugin)")
     args = ap.parse_args()
     try:
         if args.autotest:
             sys.exit(autotest(args.out))
         if args.file:
             disco = info_da_file(args.file)
+            if disco["durata"] > FINESTRA_SEC + 2:
+                disco["inizio"] = 0.3 * (disco["durata"] - FINESTRA_SEC)
         else:
             cat = trova_catalogo(args.catalogo)
             bpm = args.bpm or (None, None)
@@ -495,7 +576,7 @@ def main():
                 # niente catalogo (o nessun risultato): si pesca direttamente dalle cartelle della musica
                 disco = pesca_da_cartelle(args.out, bpm[0], bpm[1], args.camelot, args.contiene, args.anno)
         print(f"Record: {disco['nome']}", flush=True)
-        rendi(disco, args.out)
+        rendi(disco, args.out, veloce=args.veloce, fast=args.fast, cartella=args.cartella)
     except Errore as e:
         print("ERROR: " + str(e), flush=True)
         sys.exit(2)

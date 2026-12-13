@@ -59,14 +59,32 @@ public:
     void setHeld (int pad, bool);
     std::shared_ptr<const Record> getPadRecord (int pad) const;    // il disco da cui viene il pad
 
-    // SLICE: il pad diviso in 4, 8 o 16 fette (0 = intero). Le fette del pad scelto: note da C2 in su
+    // SLICE: 0 = pad intero, kAutoSlices = fette tagliate sui colpi veri, 4 / 8 / 16 = parti uguali
+    static constexpr int kAutoSlices = -1, kMaxSlices = 16;
     int getSlices (int pad) const               { return padSlices[(size_t) pad].load(); }
-    void setSlices (int pad, int n)             { padSlices[(size_t) pad].store (n == 4 || n == 8 || n == 16 ? n : 0); }
+    void setSlices (int pad, int n)             { padSlices[(size_t) pad].store (n == 4 || n == 8 || n == 16 || n == kAutoSlices ? n : 0); }
+    int sliceCount (int pad) const;             // quante fette ha adesso il pad (0 = SLICE spento)
+    std::vector<float> slicePoints (int pad) const;   // inizio di ogni fetta (0..1) + 1.0 in fondo
     void sliceOnFromUI (int pad, int slice);
     void sliceOffFromUI (int pad, int slice);
-    static constexpr int kFirstSliceNote = 48;      // C2
+    // KEYS: un pad "chiuso" sulla tastiera. Acceso: il MIDI da C1 in su suona solo le sue fette. -1 = spento
+    std::atomic<int> keysPad { -1 };
+    // ogni fetta: intonazione (semitoni), volume (dB), al contrario
+    enum { slPitch = 0, slVolume, slReverse, slCount };
+    float getSliceParam (int pad, int slice, int k) const   { return sliceParam[(size_t) pad][(size_t) slice][(size_t) k].load(); }
+    void setSliceParam (int pad, int slice, int k, float v);
+    std::array<std::atomic<int>, kNumPads> selSlice;          // fetta scelta in ogni pad (per i comandi e il sequencer)
+    juce::File writeSliceWav (int pad, int slice);
+    // il passo del sequencer può suonare una fetta (-1 = il pad intero)
+    int getStepSlice (int pad, int step) const              { return stepSlice[(size_t) pad][(size_t) step].load(); }
+    void setStepSlice (int pad, int step, int slice)        { stepSlice[(size_t) pad][(size_t) step].store (slice); }
 
     void nudgePad (int pad, double seconds);         // sposta l'inizio di un pad (anche di pochi millisecondi)
+    void snapToAttack (int pad);                     // AUTO: aggancia l'inizio al primo colpo vero
+
+    // LOAD: un brano scelto da te. In pochi secondi suona il brano intero, poi arrivano gli stem
+    void loadFromFile (const juce::File& audioFile);
+    void markDirtyForTest()                         { markDirty(); }
     void resetNudge (int pad);
 
     // inviluppo e volume di ogni pad: 0 attacco ms, 1 decadimento ms, 2 sustain 0..1, 3 rilascio ms, 4 volume dB
@@ -149,15 +167,23 @@ private:
     void pushUi (bool on, int pad, int slice);
 
     struct Voice { bool active = false; int pad = 0; double pos = 0; float env = 0; int stage = 0; bool releasing = false, loop = false, held = false; int age = 0;
-                   int slice = -1; float sliceA = 0.0f, sliceB = 1.0f; };
+                   int slice = -1; int sliceA = 0, sliceB = 0; double rate = 1.0; bool reverse = false; float gain = 1.0f;
+                   int semis = 0, variant = -1; };
     std::array<std::atomic<int>, kNumPads> padSlices;
+    std::array<std::array<std::array<std::atomic<float>, slCount>, kMaxSlices>, kNumPads> sliceParam;
+    std::array<std::array<std::atomic<int>, kMaxSteps>, kNumPads> stepSlice;
+    std::array<std::vector<float>, kNumPads> uiAutoSlices;          // copie per l'interfaccia (stateLock)
+    juce::File awaitingFolder;                                      // LOAD: il disco che si sta aspettando (stateLock)
+    std::atomic<bool> userTouchedPads { false }, stemsArrivedNote { false };
+    int upgradeTick = 0;
+    bool sliceBounds (const PadAudio&, int pad, int slice, int& a, int& b) const;
     std::array<std::shared_ptr<const Record>, kNumPads> padRecs;    // protetti da stateLock
     std::array<bool, kNumPads> held {};
     std::array<juce::File, kNumPads> pendingHeld;                   // dischi dei pad tenuti, da ricaricare all'apertura del progetto
     std::array<std::array<std::atomic<float>, envCount>, kNumPads> padEnv;
     std::array<Voice, 16> voices;
     int voiceClock = 0;
-    float stemGain[stem::count] { 1, 1, 1, 1 };
+    float stemGain[stem::count + 1] { 1, 1, 1, 1, 1 };      // l'ultimo è il brano intero (sempre acceso)
     float toneState[2] { 0, 0 };
     std::array<std::atomic<float>, kNumPads> padPos;
     std::array<std::atomic<juce::uint32>, kNumPads> patterns;

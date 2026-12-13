@@ -54,6 +54,12 @@ static bool readStem (juce::AudioFormatManager& fm, const juce::File& f, juce::A
     return true;
 }
 
+bool Record::hasStemFilesOnDisk() const
+{
+    for (auto* n : kStemFiles) if (! folder.getChildFile (n).existsAsFile()) return false;
+    return true;
+}
+
 std::shared_ptr<Record> Record::load (const juce::File& folder, juce::String& error)
 {
     auto infoFile = folder.getChildFile ("info.json");
@@ -87,10 +93,25 @@ std::shared_ptr<Record> Record::load (const juce::File& folder, juce::String& er
     if (rec->bpm < 40.0 || rec->bpm > 260.0) rec->bpm = 120.0;
     rec->trackSeconds = (double) info.getProperty ("durata_brano", 0.0);
 
-    // ---- stem
+    rec->infoTime = infoFile.getLastModificationTime();
+
+    // ---- stem (oppure, finché il motore li sta ancora separando, il brano intero)
     juce::AudioFormatManager fm;
     fm.registerBasicFormats();
     int loaded = 0, maxLen = 0;
+    if ((bool) info.getProperty ("solo_mix", false))
+    {
+        double sr = 0;
+        if (readStem (fm, folder.getChildFile ("mix.wav"), rec->mix, sr))
+        {
+            rec->mixOnly = true;
+            rec->sampleRate = sr;
+            maxLen = rec->mix.getNumSamples();
+            for (int s = 0; s < stem::count; ++s) { rec->stems[s].setSize (2, maxLen); rec->stems[s].clear(); }
+            loaded = 1;
+        }
+    }
+    if (! rec->mixOnly)
     for (int s = 0; s < stem::count; ++s)
     {
         double sr = 0;
@@ -106,7 +127,7 @@ std::shared_ptr<Record> Record::load (const juce::File& folder, juce::String& er
     {
         auto& b = rec->stems[s];
         if (b.getNumSamples() != maxLen) b.setSize (2, maxLen, true, true, false);
-        rec->stemEmpty[s] = b.getRMSLevel (0, 0, maxLen) < 0.004f;
+        rec->stemEmpty[s] = rec->mixOnly || b.getRMSLevel (0, 0, maxLen) < 0.004f;
     }
 
     // ---- griglia dei battiti
@@ -175,7 +196,8 @@ std::shared_ptr<Record> Record::load (const juce::File& folder, juce::String& er
         for (int i = a; i < b; i += 8)
         {
             float v = 0.0f;
-            for (int s = 0; s < stem::count; ++s) v += rec->stems[s].getSample (0, i);
+            if (rec->mixOnly) v = rec->mix.getSample (0, i);
+            else for (int s = 0; s < stem::count; ++s) v += rec->stems[s].getSample (0, i);
             pk = juce::jmax (pk, std::abs (v));
         }
         rec->overview[(size_t) c] = pk;

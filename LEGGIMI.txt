@@ -22,12 +22,27 @@ Per usare altre cartelle: scrivile, una per riga, in un file sorgenti.txt nella 
 READY = dischi già preparati e non ancora ascoltati. Il motore ne tiene pronti 3 (circa 3 minuti l'uno).
 Clic sul riquadro READY: spiegazione e, se c'è, il testo dell'ultimo errore del motore.
 
+LOAD (versione 0.4)
+Pulsante LOAD... sullo schermino: scegli un brano. In 1-2 secondi i pad suonano il brano intero,
+a tempo; gli stem separati arrivano dopo, in sottofondo, e si aggiungono da soli.
+La separazione ora usa tutti i core e, se va, la scheda grafica del Mac.
+Impostazioni > FAST stems: circa 4 volte più veloce, un po' meno pulito.
+
 SUONARE
 Pad 1-8 = note MIDI C1 ... G1, oppure clic sui pad.
 LOOP / TRIG, GATE, PITCH, TAPE, RECORD'S TEMPO, mute e solo degli stem.
 PICK acceso: clic sulla forma d'onda grande per spostare l'inizio del pad scelto.
 WAV e MIDI: trascinali in una traccia di Live.
-Riga del pad scelto:
+Riga del pad scelto (prima riga):
+  AUTO = l'inizio del pad si aggancia al primo colpo vero (lo fa già da solo quando apri un disco).
+  PAD PITCH = intonazione solo di questo pad, sempre a tempo. TAPE = solo questo pad come un nastro.
+Seconda riga, le fette:
+  SLICE: OFF / AUTO (tagliate sui colpi veri) / 4 / 8 / 16.
+  KEYS: la tastiera MIDI suona solo le fette di questo pad, da C1 in su. Spento: C1-G1 = pad interi.
+  < SLICE n > sceglie la fetta (la suona); PITCH e volume della fetta, REV = al contrario.
+  SLICE WAV, oppure trascina la fetta dalla forma d'onda del pad: il WAV della fetta.
+  Nel sequencer, con SLICE acceso, ogni passo suona la fetta scelta (il numero sul passo).
+Inoltre:
   START  << >> = un sedicesimo di battuta, < > = 2 millisecondi, doppio clic sul numero = torna sulla griglia.
   Puoi anche trascinare il numero del pad sulla forma d'onda grande (Cmd = senza calamita).
   LENGTH /2 x2, SLICE (4, 8, 16 fette: le fette del pad scelto suonano da C2 in su, o cliccandole),

@@ -43,6 +43,13 @@ public:
     int numKept() const;
     juce::Array<juce::File> keptRecords() const;      // i dischi tenuti che esistono ancora
 
+    // LOAD: un brano scelto. Passa davanti a tutto (il disco in preparazione in sottofondo si ferma)
+    void requestFile (const juce::File& audioFile, const juce::String& folderName);
+    bool isPreparingYours() const                { return yours.load(); }
+    // FAST: modello più veloce (htdemucs, uno invece di quattro), un po' meno pulito
+    void setFast (bool b);
+    bool getFast() const                         { return fast.load(); }
+
     void setAutoDig (bool);
     bool getAutoDig() const                      { return autoDig.load(); }
     void setFilters (const DigFilters&);
@@ -70,7 +77,9 @@ private:
     juce::String message, errorDetail;
     std::atomic<int> engineUpdated { 0 };
 
-    std::atomic<bool> autoDig { true }, digging { false };
+    std::atomic<bool> autoDig { true }, digging { false }, fast { false }, yours { false };
+    juce::File pendingFile;
+    juce::String pendingName;
     std::atomic<double> digStartMs { 0.0 }, expectedSec { 200.0 };
     std::shared_ptr<std::atomic<bool>> alive;
 };
