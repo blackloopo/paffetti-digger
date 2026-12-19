@@ -1,0 +1,3 @@
+commit c92f08ecfef20bca7014c9d8d526d96221c1521b
+configura=success compila=success firma=success
+auval=success pluginval=success zip=success

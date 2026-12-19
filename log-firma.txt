@@ -1,0 +1,3 @@
+build/PaffettiDigger_artefacts/Release/VST3/Paffetti Digger.vst3: replacing existing signature
+build/PaffettiDigger_artefacts/Release/AU/Paffetti Digger.component: replacing existing signature
+Architectures in the fat file: build/PaffettiDigger_artefacts/Release/VST3/Paffetti Digger.vst3/Contents/MacOS/Paffetti Digger are: x86_64 arm64 
