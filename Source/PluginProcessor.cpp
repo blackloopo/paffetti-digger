@@ -445,7 +445,7 @@ void DiggerProcessor::startVoice (int pad, bool loop, bool heldNote, int slice)
         slot->pos = slot->reverse ? (double) b - 1.0 : (double) a;
     }
     else if (slice >= 0) slot->active = false;           // fetta che non esiste
-    else if (loop && syncNow && live != nullptr && live->pad[pad].length > 0)
+    else if (loop && syncNow && live != nullptr && live->pad[pad].length > 0 && onGrid (live->pad[pad]))
         slot->pos = syncedPos (pad, live->pad[pad].length, live->pad[pad].beats, evOffset);   // entra al punto giusto della battuta
 }
 
@@ -465,6 +465,13 @@ double DiggerProcessor::syncedPos (int pad, int length, double beats, int offset
     double ph = std::fmod (blockPpq + offset * ppqPerSample, beats);
     if (ph < 0.0) ph += beats;
     return ph / beats * length;
+}
+
+bool DiggerProcessor::onGrid (const PadAudio& pa) const
+{
+    if (pa.length <= 0 || ppqPerSample <= 0.0) return false;
+    const double expected = pa.beats / ppqPerSample;
+    return std::abs (pa.length - expected) <= juce::jmax (8.0, expected * 0.003);
 }
 
 bool DiggerProcessor::sliceBounds (const PadAudio& pa, int pad, int slice, int& a, int& b) const
@@ -565,7 +572,7 @@ void DiggerProcessor::renderSegment (juce::AudioBuffer<float>& buffer, int start
             }
             if (idx >= pa.length)
             {
-                if (v.loop && ! v.releasing) { v.pos = 0.0; idx = 0; }
+                if (v.loop && ! v.releasing) { v.pos -= pa.length; if (v.pos < 0.0 || v.pos >= pa.length) v.pos = 0.0; idx = (int) v.pos; }
                 else { v.active = false; continue; }
             }
             const int vp = v.pad;
@@ -578,13 +585,30 @@ void DiggerProcessor::renderSegment (juce::AudioBuffer<float>& buffer, int start
             float sl = 0.0f, sr2 = 0.0f;
             const float frac = (float) (v.pos - idx);
             const int idx2 = juce::jmin (pa.length - 1, idx + 1);
+            float wNew = 1.0f, wOld = 0.0f;
+            int jdx = 0, jdx2 = 0; float jfrac = 0.0f;
+            if (v.xLeft > 0)
+            {
+                // dissolvenza incrociata: la vecchia posizione sfuma, la nuova entra
+                wOld = (float) v.xLeft / (float) kXfade; wNew = 1.0f - wOld;
+                if (v.xPos >= pa.length) v.xPos -= pa.length;
+                jdx = juce::jlimit (0, pa.length - 1, (int) v.xPos);
+                jdx2 = juce::jmin (pa.length - 1, jdx + 1);
+                jfrac = (float) (v.xPos - jdx);
+                v.xPos += v.rate; --v.xLeft;
+            }
             for (int k = 0; k < pa.numLayers; ++k)
             {
                 const float g = stemGain[pa.layerStem[k]];
                 const auto* c0 = pa.layers[k].getReadPointer (0);
                 const auto* c1 = pa.layers[k].getReadPointer (1);
-                sl += g * (c0[idx] + frac * (c0[idx2] - c0[idx]));
-                sr2 += g * (c1[idx] + frac * (c1[idx2] - c1[idx]));
+                sl += g * wNew * (c0[idx] + frac * (c0[idx2] - c0[idx]));
+                sr2 += g * wNew * (c1[idx] + frac * (c1[idx2] - c1[idx]));
+                if (wOld > 0.0f)
+                {
+                    sl += g * wOld * (c0[jdx] + jfrac * (c0[jdx2] - c0[jdx]));
+                    sr2 += g * wOld * (c1[jdx] + jfrac * (c1[jdx2] - c1[jdx]));
+                }
             }
             const float gv = v.env * vol[vp] * v.gain * edge;
             padBus.getWritePointer (vp * 2)[start + i] += sl * gv;
@@ -630,7 +654,7 @@ void DiggerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
                     if (oldLen > 0 && newLen > 0)
                     {
                         const double k = (double) newLen / oldLen;
-                        v.pos *= k;
+                        v.pos *= k; v.xPos *= k;
                         v.sliceA = (int) (v.sliceA * k); v.sliceB = juce::jmin (newLen, (int) (v.sliceB * k));
                         v.variant = v.semis != 0 ? incoming->findVariant (v.pad, v.semis) : -1;
                     }
@@ -712,18 +736,37 @@ void DiggerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
 
     std::sort (evs, evs + ne, [] (const Ev& a, const Ev& b) { return a.offset < b.offset; });
 
-    // SYNC: se Live salta, riparte o va in loop, i loop si rimettono subito al punto giusto della griglia
+    // SYNC: i loop restano sulla griglia di Live.
+    //  - piccoli scarti (arrotondamenti): si recuperano piano, meno di un campione per blocco, senza che si senta
+    //  - Live salta, riparte, va in loop, o arriva l'audio rifatto a un tempo nuovo: salto con dissolvenza incrociata
+    //  - pad volutamente fuori griglia (TAPE, BPM +/-, RECORD'S TEMPO, tempo appena cambiato): nessuna correzione
     if (syncNow && live != nullptr)
+    {
+        const bool transportJump = ! wasPlaying || std::abs (ppq - syncExpectedPpq) > 0.005;
         for (auto& v : voices)
-            if (v.active && v.loop && v.slice < 0 && ! v.releasing)
+            if (v.active && v.loop && v.slice < 0 && ! v.releasing && v.variant < 0)
             {
                 const auto& pa = live->pad[v.pad];
-                if (pa.length <= 0) continue;
+                if (! onGrid (pa)) continue;
+                const double L = pa.length;
                 const double want = syncedPos (v.pad, pa.length, pa.beats, 0);
-                double diff = std::abs (v.pos - want);
-                diff = juce::jmin (diff, pa.length - diff);
-                if (diff > 48.0) v.pos = want;
+                double d = want - v.pos;
+                while (d > L * 0.5) d -= L;
+                while (d < -L * 0.5) d += L;
+                if (transportJump || std::abs (d) > sr.load() * 0.03)
+                {
+                    if (std::abs (d) > 1.0) { v.xPos = v.pos; v.xLeft = kXfade; v.pos = want; }
+                }
+                else
+                {
+                    const double maxStep = juce::jmax (0.05, n * 0.0015);
+                    v.pos += juce::jlimit (-maxStep, maxStep, d);
+                    if (v.pos < 0.0) v.pos += L;
+                    if (v.pos >= L) v.pos -= L;
+                }
             }
+    }
+    syncExpectedPpq = syncNow ? ppq + n * ppqPerSample : -1.0e9;
 
     const bool loopMode = pMode->load() < 0.5f, gate = pGate->load() > 0.5f;
     int cursor = 0;
@@ -799,6 +842,23 @@ void DiggerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
             for (int i = 0; i < n; ++i) { z += a * (d[i] - z); d[i] = 0.8f * (z * lo + (d[i] - z) * hi); }
             toneState[c] = z;
         }
+    }
+
+    // ---- limitatore di sicurezza: tanti pad e delay insieme non superano mai -0.5 dB (niente distorsione sul master)
+    {
+        auto* L = buffer.getWritePointer (0);
+        auto* R = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : nullptr;
+        const float ceiling = 0.944f;
+        const float rel = 1.0f - std::exp (-1.0f / (0.15f * (float) sr.load()));
+        float g = limGain;
+        for (int i = 0; i < n; ++i)
+        {
+            const float pk = juce::jmax (std::abs (L[i]), R != nullptr ? std::abs (R[i]) : 0.0f);
+            const float need = pk * g > ceiling ? ceiling / pk : 1.0f;
+            g = need < g ? need : g + (1.0f - g) * rel;
+            L[i] *= g; if (R != nullptr) R[i] *= g;
+        }
+        limGain = g;
     }
 
     // ---- per l'interfaccia: a che punto è ogni pad

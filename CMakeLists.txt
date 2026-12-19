@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(PaffettiDigger VERSION 0.6.0)
+project(PaffettiDigger VERSION 0.6.1)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -81,6 +81,6 @@ if(PD_BUILD_TESTS)
     target_include_directories(PDTest PRIVATE ${PD_DEPS} ${PD_DEPS}/signalsmith-stretch)
     target_compile_definitions(PDTest PRIVATE ${PD_DEFS} JUCE_ALSA=0 JUCE_JACK=0 JUCE_MODAL_LOOPS_PERMITTED=1
         JucePlugin_Name="Paffetti Digger" JucePlugin_IsSynth=1 JucePlugin_WantsMidiInput=1
-        JucePlugin_ProducesMidiOutput=0 JucePlugin_IsMidiEffect=0 JucePlugin_VersionString="0.6.0")
+        JucePlugin_ProducesMidiOutput=0 JucePlugin_IsMidiEffect=0 JucePlugin_VersionString="0.6.1")
     target_link_libraries(PDTest PRIVATE ${PD_LIBS})
 endif()

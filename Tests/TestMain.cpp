@@ -204,6 +204,137 @@ int main (int argc, char** argv)
     auto rec = proc->getRecord();
     if (rec == nullptr) { std::cout << "nessun disco: " << proc->getStatus() << "\n"; return 1; }
     std::cout << "  disco: " << rec->artist << " / " << rec->title << "  bpm " << rec->bpm << "  battiti " << rec->numBeats() << "  " << rec->source << "\n";
+    // ================== PROVA DI LUNGA DURATA (PDTest <cartella> soak): il suono resta uguale dopo minuti di uso?
+    if (argc > 2 && juce::String (argv[2]) == "soak")
+    {
+        ph.bpm = 124.0; ph.playing = false;
+        run (*proc, ph, sr, 0.5);
+        waitReady (*proc);
+        // discontinuità in un segnale liscio (la voce di prova è una sinusoide a 440 Hz)
+        auto clicks = [] (const std::vector<float>& v, int from)
+        {
+            int c = 0;
+            for (size_t i = (size_t) juce::jmax (2, from); i < v.size(); ++i)
+                if (std::abs (v[i] - 2.0f * v[i - 1] + v[i - 2]) > 0.05f) { ++c; i += 64; }
+            return c;
+        };
+        auto holdFor = [&] (int pad, double secs)
+        {
+            ph.playing = true; ph.ppq = 0.0;
+            juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36 + pad, (juce::uint8) 100), 0);
+            auto a = run (*proc, ph, sr, secs, &on);
+            juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36 + pad), 0);
+            run (*proc, ph, sr, 0.2, &off);
+            ph.playing = false; run (*proc, ph, sr, 0.3);
+            return a;
+        };
+        std::cout << "SOAK 1: pad voce tenuto 6 minuti, Live a 124, SYNC acceso\n";
+        auto a = holdFor (1, 360.0);
+        std::cout << "  click: " << clicks (a, (int) (0.1 * sr)) << "\n";
+        // stesso punto della battuta, minuto 1 contro minuto 5
+        const double cyc = 4.0 * 60.0 / 124.0 * sr;
+        auto corrAt = [&] (int c0, int c1)
+        {
+            const int i0 = (int) std::llround (c0 * cyc), i1 = (int) std::llround (c1 * cyc);
+            double sxy = 0, sxx = 0, syy = 0, md = 0;
+            for (int i = 2000; i < (int) cyc - 2000; ++i)
+            {
+                const double x = a[(size_t) (i0 + i)], y = a[(size_t) (i1 + i)];
+                sxy += x * y; sxx += x * x; syy += y * y; md = juce::jmax (md, std::abs (x - y));
+            }
+            std::cout << "  battuta " << c0 << " contro battuta " << c1 << ": correlazione " << juce::String (sxy / std::sqrt (sxx * syy + 1e-12), 5)
+                      << ", differenza massima " << juce::String (md, 4) << "\n";
+        };
+        corrAt (5, 30); corrAt (5, 120); corrAt (5, 175);
+
+        std::cout << "SOAK 2: stesso, con BPM +1 (trim)\n";
+        setP (*proc, "trim", 1.0f); waitReady (*proc);
+        auto b = holdFor (1, 30.0);
+        std::cout << "  click: " << clicks (b, (int) (0.1 * sr)) << "\n";
+        setP (*proc, "trim", 0.0f); waitReady (*proc);
+
+        std::cout << "SOAK 3: RECORD'S TEMPO acceso\n";
+        setP (*proc, "recTempo", 1.0f); waitReady (*proc);
+        auto c = holdFor (1, 30.0);
+        std::cout << "  click: " << clicks (c, (int) (0.1 * sr)) << "\n";
+        setP (*proc, "recTempo", 0.0f); waitReady (*proc);
+
+        std::cout << "SOAK 4: Live cambia tempo mentre il pad suona (124 -> 126)\n";
+        {
+            ph.playing = true; ph.ppq = 0.0;
+            juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 37, (juce::uint8) 100), 0);
+            auto d1 = run (*proc, ph, sr, 5.0, &on);
+            ph.bpm = 126.0;
+            std::vector<float> d2;
+            for (int k = 0; k < 40; ++k) { auto t = run (*proc, ph, sr, 0.25); d2.insert (d2.end(), t.begin(), t.end()); juce::MessageManager::getInstance()->runDispatchLoopUntil (5); }
+            std::cout << "  click prima: " << clicks (d1, (int) (0.1 * sr)) << ", nei 10 s dopo il cambio: " << clicks (d2, 0) << "\n";
+            juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 37), 0);
+            run (*proc, ph, sr, 0.2, &off);
+            ph.playing = false; ph.bpm = 124.0; run (*proc, ph, sr, 0.3); waitReady (*proc);
+        }
+
+        std::cout << "SOAK 4b: dopo il cambio di tempo (e l'audio rifatto) la batteria torna sulla griglia a 126\n";
+        {
+            ph.bpm = 126.0; run (*proc, ph, sr, 0.3); waitReady (*proc);
+            ph.playing = true; ph.ppq = 0.0;
+            juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36 + 5, (juce::uint8) 100), 0);
+            auto x = run (*proc, ph, sr, 3.0, &on);
+            auto os = onsets (x, sr);
+            double worst = 0; for (auto t : os) { const double b2 = t * 126.0 / 60.0; worst = juce::jmax (worst, std::abs (b2 - std::round (b2)) * 60.0 / 126.0); }
+            std::cout << "  colpi: " << os.size() << ", scarto massimo dalla griglia " << juce::String (worst * 1000.0, 2) << " ms\n";
+            juce::MidiBuffer off; off.addEvent (juce::MidiMessage::noteOff (1, 36 + 5), 0);
+            run (*proc, ph, sr, 0.2, &off);
+            ph.playing = false; ph.bpm = 124.0; run (*proc, ph, sr, 0.3); waitReady (*proc);
+        }
+
+        std::cout << "SOAK 5: il suono torna identico dopo aver usato e rimesso a zero tutti gli effetti?\n";
+        {
+            auto before = holdFor (1, 4.0);
+            for (int k = 0; k < DiggerProcessor::fxCount; ++k) proc->setPadFx (1, k, DiggerProcessor::fxMax (k) * 0.6f);
+            proc->setPadFx (1, DiggerProcessor::fxRepeat, 1.0f);
+            holdFor (1, 8.0);
+            for (int k = 0; k < DiggerProcessor::fxCount; ++k) proc->setPadFx (1, k, DiggerProcessor::fxDefault (k));
+            run (*proc, ph, sr, 15.0);
+            auto after = holdFor (1, 4.0);
+            double md = 0; for (size_t i = 0; i < before.size() && i < after.size(); ++i) md = juce::jmax (md, (double) std::abs (before[i] - after[i]));
+            std::cout << "  differenza massima prima/dopo: " << juce::String (md, 5) << "\n";
+        }
+
+        std::cout << "SOAK 6: il suono torna identico dopo 20 cambi di pitch avanti e indietro?\n";
+        {
+            auto before = holdFor (1, 4.0);
+            for (int k = 0; k < 20; ++k) { setP (*proc, "pitch", (float) ((k % 5) - 2)); waitReady (*proc, 5000); }
+            setP (*proc, "pitch", 0.0f); waitReady (*proc);
+            auto after = holdFor (1, 4.0);
+            double md = 0; for (size_t i = 0; i < before.size() && i < after.size(); ++i) md = juce::jmax (md, (double) std::abs (before[i] - after[i]));
+            std::cout << "  differenza massima prima/dopo: " << juce::String (md, 5) << "\n";
+        }
+
+        std::cout << "SOAK 7: 3 minuti con loop, sequencer, effetti che cambiano e cambi di disco\n";
+        {
+            setP (*proc, "seqOn", 1.0f);
+            for (int s2 : { 0, 4, 8, 12 }) proc->toggleStep (7, s2);
+            ph.playing = true; ph.ppq = 0.0;
+            juce::MidiBuffer on; on.addEvent (juce::MidiMessage::noteOn (1, 36 + 5, (juce::uint8) 100), 0);
+            on.addEvent (juce::MidiMessage::noteOn (1, 36 + 1, (juce::uint8) 100), 0);
+            run (*proc, ph, sr, 0.1, &on);
+            float worst = 0; bool bad = false; double peakMax = 0;
+            for (int t = 0; t < 180; ++t)
+            {
+                if (t % 20 == 5) proc->setPadFx (5, DiggerProcessor::fxCut, (float) ((t / 20) % 3 - 1) * 0.5f);
+                if (t % 30 == 10) proc->setPadFx (1, DiggerProcessor::fxDelay, (t / 30) % 2 ? 0.5f : 0.0f);
+                if (t % 45 == 20) setP (*proc, "pitch", (float) ((t / 45) % 3 - 1));
+                if (t % 60 == 59) proc->nextRecord();
+                auto x = run (*proc, ph, sr, 1.0);
+                juce::MessageManager::getInstance()->runDispatchLoopUntil (2);
+                for (auto v : x) { if (! std::isfinite (v)) bad = true; peakMax = juce::jmax (peakMax, (double) std::abs (v)); }
+                worst = juce::jmax (worst, rms (x, 0, (int) x.size()));
+            }
+            std::cout << "  valori non validi: " << (bad ? "SI" : "no") << ", picco massimo " << peakMax << ", rms massimo " << worst << "\n";
+        }
+        return 0;
+    }
+
     check (std::abs (rec->bpm - 122.0) < 0.05, "il tempo vero viene dalla griglia (122.0), non dal valore a scatti (123.05)");
     check (proc->getPadDefs()[5].stem == stem::drums && proc->getPadDefs()[5].numBeats == 4, "i pad proposti dal motore vengono letti");
 

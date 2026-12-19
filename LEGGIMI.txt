@@ -28,6 +28,14 @@ a tempo; gli stem separati arrivano dopo, in sottofondo, e si aggiungono da soli
 La separazione ora usa tutti i core e, se va, la scheda grafica del Mac.
 Impostazioni > FAST stems: circa 4 volte più veloce, un po' meno pulito.
 
+CORREZIONE 0.6.1
+Il suono si rovinava dopo un po' (scricchiolii continui): succedeva con SYNC acceso e Live in play
+quando un loop non era lungo esattamente quanto il tempo di Live (BPM +/-, RECORD'S TEMPO, TAPE,
+o nei secondi dopo un cambio di tempo). Il SYNC lo rimetteva a posto con dei salti, decine al secondo.
+Ora: piccoli scarti recuperati senza che si senta, salti veri (Live riparte o va in loop) con una
+dissolvenza, e i loop volutamente fuori tempo non vengono più toccati.
+In più un limitatore di sicurezza sull'uscita: tanti pad insieme non superano mai -0.5 dB.
+
 NOVITÀ 0.6
 BEAT REPEAT ora suona solo finché tieni premuto: il pulsante grande (alla griglia scelta)
   oppure direttamente 1/4, 1/8, 1/16, 1/32. Lasci e il pad riprende normale.

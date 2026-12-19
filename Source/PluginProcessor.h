@@ -181,7 +181,9 @@ private:
 
     struct Voice { bool active = false; int pad = 0; double pos = 0; float env = 0; int stage = 0; bool releasing = false, loop = false, held = false; int age = 0;
                    int slice = -1; int sliceA = 0, sliceB = 0; double rate = 1.0; bool reverse = false; float gain = 1.0f;
-                   int semis = 0, variant = -1; };
+                   int semis = 0, variant = -1;
+                   double xPos = 0.0; int xLeft = 0; };      // dissolvenza incrociata quando il loop si rimette sulla griglia
+    static constexpr int kXfade = 384;
     std::array<std::atomic<int>, kNumPads> padSlices;
     std::array<std::array<std::atomic<float>, fxCount>, kNumPads> padFx;
     float padGainNow[kNumPads] { 1, 1, 1, 1, 1, 1, 1, 1 };       // SOLO / MUTE dei pad, senza click
@@ -193,6 +195,9 @@ private:
     int evOffset = 0;
     std::atomic<float>* pSync = nullptr;
     double syncedPos (int pad, int length, double beats, int offset) const;
+    bool onGrid (const PadAudio&) const;             // il loop è lungo quanto deve a questo tempo (niente TAPE, trim, RECORD'S TEMPO)
+    double syncExpectedPpq = -1.0e9;
+    float limGain = 1.0f;                            // limitatore di sicurezza sull'uscita
     std::array<std::array<std::array<std::atomic<float>, slCount>, kMaxSlices>, kNumPads> sliceParam;
     std::array<std::array<std::atomic<int>, kMaxSteps>, kNumPads> stepSlice;
     std::array<std::vector<float>, kNumPads> uiAutoSlices;          // copie per l'interfaccia (stateLock)
